@@ -809,5 +809,23 @@ function validWeek(w, sessions, n, label) {
   ok(!side || side.reasons.some(r => r.code === 'TEMPLATE') || side.id === 'machine-lateral-raise' || tp.state.lifts['machine-lateral-raise'].daysSince < 3, 'template: a calendar lift is preferred', side && side.id);
 }
 
+// ---- 15. Same muscle, different lift (bug report 26 Nov 2026) -----------------------------
+// Cable lateral raises on Monday must stop any side-delt lift on Tuesday, however long ago that
+// other lift was done: recovery belongs to the muscle, not the lift.
+{
+  const hh = history(T).filter(s => s.date < add(T, -1)).concat([
+    sess(add(T, -60), ['machine-lateral-raise']),
+    sess(add(T, -1), ['cable-lateral-raise', 'cable-lateral-raise'].slice(0, 1).concat(['seated-cable-row']))]);
+  hh[hh.length - 1].exercises[0].sets.push({ kg: 7, reps: 10 });            // 4 sets of cable laterals
+  const tt = P.planToday({ sessions: hh, catalogue: CAT, today: T, config: {} });
+  const m = tt.state.muscles.sideDelts;
+  ok(m.daysSinceDirect === 1 && m.lastDirect.names.indexOf('Cable lateral raise') >= 0, 'same muscle: yesterday\'s cable laterals are side delts\' last session', m.lastDirect);
+  ok(!P.isRecovered(m, P.resolveConfig({})), 'same muscle: side delts are not recovered the next day, even with little fatigue left', { fatigue: m.fatigue });
+  ok(tt.session.items.every(it => it.muscle !== 'sideDelts'), 'same muscle: no side-delt lift the day after', tt.session.items.map(i => i.id));
+  const tw = P.planToday({ sessions: hh, catalogue: CAT, today: add(T, 1), config: {} });
+  const sd = tw.session.items.filter(it => it.muscle === 'sideDelts')[0];
+  ok(!sd || /side delts last trained 2 days ago/.test(sd.reasonText), 'same muscle: the reason names the muscle\'s last session', sd && sd.reasonText);
+}
+
 console.log(`planner tests: ${passed} passed, ${failed} failed`);
 if (failed) process.exit(1);

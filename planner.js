@@ -690,6 +690,14 @@
       MUSCLES.forEach(g => { if (perDay[d][g]) fatigue[g] += perDay[d][g] * Math.exp(-hours / tauOf(g)); });
     });
     const wholeBody = r1(MUSCLES.reduce((a, g) => a + fatigue[g], 0));
+    // The last day each muscle was a main target: 2+ sets of lifts whose primary muscle it is.
+    // Two lifts for one muscle (cable and seated lateral raises) are the same muscle to recover.
+    const direct = {};
+    index.sessions.filter(s => s.date >= addDays(today, -21)).forEach(s => {
+      const per = {};
+      s.exercises.forEach(x => { const inf = index.info[x.id]; if (inf && inf.primary) { const p = per[inf.primary] = per[inf.primary] || { sets: 0, names: [] }; p.sets += (x.sets || []).length; p.names.push(inf.name); } });
+      Object.keys(per).forEach(g => { if (per[g].sets >= 2) direct[g] = { date: s.date, names: per[g].names, sets: per[g].sets }; });
+    });
     const freq = C.muscleFrequency(index.sessions, index.catalogue);
     const muscles = {};
     MUSCLES.forEach(g => {
@@ -701,7 +709,9 @@
                      target: { min: t.min, aim: t.aim, max: t.max }, done: d,
                      deficit: r1(Math.max(0, t.aim - d)),
                      daysSince: last ? dnum(today) - dnum(last) : null, lastDate: last,
-                     minGap: effectiveMuscleGap(model, cfg, g), fatigue: r1(fatigue[g]) };
+                     minGap: effectiveMuscleGap(model, cfg, g), fatigue: r1(fatigue[g]),
+                     daysSinceDirect: direct[g] ? dnum(today) - dnum(direct[g].date) : null,
+                     lastDirect: direct[g] || null };
     });
     const lifts = {};
     Object.keys(index.info).forEach(id => { lifts[id] = liftState(index, id, cfg); });
@@ -737,7 +747,11 @@
     return { drops: drops, dropoffHigh: drops.length >= R.dropoffHighCount,
              regressing: regressing, lastDate: last ? last.date : null };
   }
-  const isRecovered = (m, cfg) => m.daysSince == null || m.daysSince >= m.minGap || (m.fatigue != null && m.fatigue < cfg.recoveredBelow);
+  // Recovered: the muscle's own minimum gap has passed since it was last a main target (any lift
+  // for that muscle), AND either the gap since any work on it has passed or the fatigue left is low.
+  // Low fatigue only excuses indirect work (side delts from a press), never a direct session.
+  const isRecovered = (m, cfg) => (m.daysSinceDirect == null || m.daysSinceDirect >= m.minGap)
+    && (m.daysSince == null || m.daysSince >= m.minGap || (m.fatigue != null && m.fatigue < cfg.recoveredBelow));
   function topPriority(state, cfg) {
     let best = null, bestScore = -1;
     cfg.priorities.forEach(p => {
@@ -973,10 +987,11 @@
     const rest = T.restSec[it.pattern === 'compound' ? 'compound' : 'isolation'];
     return (it.sets * (T.workSec + rest) + T.changeoverSec) / 60;
   }
-  function liftReasonText(l, g, deficit) {
+  function liftReasonText(l, g, deficit, m) {
     const bits = [];
     if (deficit != null) bits.push(`${LABEL[g].toLowerCase()} is ${r1(deficit)} sets behind`);
-    bits.push(l.daysSince == null ? 'not logged before' : `last done ${plural(l.daysSince, 'day')} ago`);
+    if (m && m.lastDirect) bits.push(`${LABEL[g].toLowerCase()} last trained ${plural(m.daysSinceDirect, 'day')} ago (${m.lastDirect.names.join(', ')})`);
+    bits.push(l.daysSince == null ? 'this lift not logged before' : `this lift last done ${plural(l.daysSince, 'day')} ago`);
     if (l.verdict !== 'thin') bits.push(l.stalled ? `no new best in ${l.daysSinceBest} days` : l.verdict);
     return bits.join(', ');
   }
@@ -1020,7 +1035,7 @@
                      prescription: rx, value: why.value, rules: rules,
                      notes: rules.map(c => REASON_WORDS[c]).filter(Boolean),
                      reasons: [{ code: why.code, muscle: g, deficit: why.deficit }].concat(pick.reasons.map(c => ({ code: c }))),
-                     reasonText: liftReasonText(l, g, why.deficit), window: pick.win };
+                     reasonText: liftReasonText(l, g, why.deficit, state.muscles[g]), window: pick.win };
       items.push(item);
       chosen[l.id] = true;
       (movementsFor[g] = movementsFor[g] || []).push(l.info.movement);
@@ -1123,7 +1138,8 @@
       fill(g => state.muscles[g].kind === 'maintenance' ? Math.min(state.muscles[g].target.max, state.muscles[g].target.aim + 2 * cfg.volumeStep) : 0, 'SHORT_DAY_TOP_UP');
 
     // (c) Order: leg block, then compounds, then isolations; inside each, by value.
-    const rank = it => it.block === 'legs' ? 0 : it.pattern === 'compound' ? 1 : 2;
+    // The lower compound always opens the session, then its accessory, then upper compounds.
+    const rank = it => it.block === 'legs' ? (it.pattern === 'compound' ? 0 : 0.5) : it.pattern === 'compound' ? 1 : 2;
     items.sort((a, b) => rank(a) - rank(b) || b.value - a.value || (a.id < b.id ? -1 : 1));
 
     // (d) Time budget: drop the lowest-value item until the estimate fits.
@@ -1626,7 +1642,7 @@
     const rx = ctx.index ? applyRules(l, raw, cfg, ctx.index, { lowerSlot: item.block === 'legs' }).rx : raw;
     return Object.assign({}, item, { id: l.id, name: l.name, pattern: l.info.pattern, movement: l.info.movement,
       equipment: l.info.equipment, prescription: rx, swappedFrom: { id: item.id, name: item.name },
-      reasonText: `swapped in for ${item.name}; ` + liftReasonText(l, item.muscle, null) });
+      reasonText: `swapped in for ${item.name}; ` + liftReasonText(l, item.muscle, null, ctx.state.muscles[item.muscle]) });
   }
 
   return {
