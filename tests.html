@@ -2199,6 +2199,93 @@ group('Regression fixes — sync clears, parser, pins, repeats, goal, fatigue, t
   const gg = C.gaugeGeometry({ floor: 1700, ceil: 1900, intake: 1200 });
   const floorRad = Math.hypot(gg.labels.floor.x - gg.cx, gg.labels.floor.y - 4 - gg.cy);
   check('tight corridor moves floor label inside arc', floorRad < gg.r - 15 && gg.labels.floor.anchor === 'end' && gg.labels.ceil.anchor === 'start', JSON.stringify(gg.labels));
+
+  // applyDateShift must not resurrect replaced days' entries/workouts after sync merge
+  const tOld = '2026-12-20T08:00:00.000Z';
+  const tShift = '2026-12-21T12:00:00.000Z';
+  const shiftSnap = {
+    days: {
+      '2026-12-19': [{ _id: 'f19', name: 'D19 food', kcal: 1000, updatedAt: tOld, loggedAt: '2026-12-19T12:00:00.000Z' }],
+      '2026-12-20': [{ _id: 'f20', name: 'D20 food', kcal: 1500, updatedAt: tOld, loggedAt: '2026-12-20T12:00:00.000Z' }],
+      '2026-12-21': [{ _id: 'f21', name: 'D21 food', kcal: 2000, updatedAt: tOld, loggedAt: '2026-12-21T12:00:00.000Z' }]
+    },
+    meta: { '2026-12-19': tOld, '2026-12-20': tOld, '2026-12-21': tOld },
+    tombstones: {}, clears: {},
+    workouts: {
+      '2026-12-19': { date: '2026-12-19', _id: 'workout_2026-12-19', updatedAt: tOld, _tombstones: {},
+        exercises: [{ _id: 'ex19', id: 'squat', name: 'Squat', updatedAt: tOld, sets: [{ _id: 's19', kg: 100, reps: 5, updatedAt: tOld }] }] },
+      '2026-12-20': { date: '2026-12-20', _id: 'workout_2026-12-20', updatedAt: tOld, _tombstones: {},
+        exercises: [{ _id: 'ex20', id: 'bench', name: 'Bench press', updatedAt: tOld, sets: [{ _id: 's20', kg: 80, reps: 5, updatedAt: tOld }] }] },
+      '2026-12-21': { date: '2026-12-21', _id: 'workout_2026-12-21', updatedAt: tOld, _tombstones: {},
+        exercises: [{ _id: 'ex21', id: 'deadlift', name: 'Deadlift', updatedAt: tOld, sets: [{ _id: 's21', kg: 140, reps: 5, updatedAt: tOld }] }] }
+    },
+    wkMeta: { '2026-12-19': tOld, '2026-12-20': tOld, '2026-12-21': tOld },
+    weights: {}, wMeta: {}, measures: {}, mMeta: {}, suppLog: {}, sMeta: {}, nudges: {}, nMeta: {},
+    activeDate: '2026-12-21'
+  };
+  const preShiftRemote = JSON.parse(JSON.stringify(shiftSnap));
+  const shiftPlan3 = C.buildShiftPlan(shiftSnap, { fromDate: '2026-12-19', toDate: '2026-12-21', shiftDays: 1, activeDate: '2026-12-21', wallDate: '2026-12-20' });
+  const shifted3 = C.applyDateShift(shiftSnap, shiftPlan3, tShift);
+  const mergedFood3 = C.mergeRecordStates(shifted3, preShiftRemote);
+  check('3-day shift back + sync merge keeps only incoming food on each replaced day',
+    mergedFood3.days['2026-12-18'].map(e => e._id).join(',') === 'f19' &&
+    mergedFood3.days['2026-12-19'].map(e => e._id).join(',') === 'f20' &&
+    mergedFood3.days['2026-12-20'].map(e => e._id).join(',') === 'f21' &&
+    mergedFood3.days['2026-12-21'].length === 0,
+    JSON.stringify(mergedFood3.days));
+
+  const mergedWk3 = C.mergeWorkoutStates(
+    { days: shifted3.workouts, meta: shifted3.wkMeta },
+    { days: preShiftRemote.workouts, meta: preShiftRemote.wkMeta });
+  check('3-day shift back + sync merge keeps only incoming workout on each replaced day',
+    mergedWk3.days['2026-12-18'].exercises.map(e => e._id).join(',') === 'ex19' &&
+    mergedWk3.days['2026-12-19'].exercises.map(e => e._id).join(',') === 'ex20' &&
+    mergedWk3.days['2026-12-20'].exercises.map(e => e._id).join(',') === 'ex21' &&
+    mergedWk3.days['2026-12-21'].exercises.length === 0,
+    JSON.stringify(mergedWk3.days));
+
+  // Replaced day where incoming day has NO food (only workout) stays cleared after sync merge
+  const noFoodSnap = {
+    days: { '2026-12-19': [{ _id: 'f19only', name: 'Old food', kcal: 800, updatedAt: tOld }] },
+    meta: { '2026-12-19': tOld }, tombstones: {}, clears: {},
+    workouts: {
+      '2026-12-20': { date: '2026-12-20', _id: 'workout_2026-12-20', updatedAt: tOld, _tombstones: {},
+        exercises: [{ _id: 'ex20only', id: 'row', name: 'Row', updatedAt: tOld, sets: [{ _id: 's20only', kg: 60, reps: 8, updatedAt: tOld }] }] }
+    },
+    wkMeta: { '2026-12-20': tOld },
+    weights: {}, wMeta: {}, measures: {}, mMeta: {}, suppLog: {}, sMeta: {}, nudges: {}, nMeta: {},
+    activeDate: '2026-12-20'
+  };
+  const noFoodRemote = JSON.parse(JSON.stringify(noFoodSnap));
+  const noFoodPlan = C.buildShiftPlan(noFoodSnap, { fromDate: '2026-12-19', toDate: '2026-12-20', shiftDays: 1, activeDate: '2026-12-20', wallDate: '2026-12-19' });
+  const noFoodShifted = C.applyDateShift(noFoodSnap, noFoodPlan, tShift);
+  const noFoodMerged = C.mergeRecordStates(noFoodShifted, noFoodRemote);
+  check('replaced day with empty incoming food stays cleared after sync merge',
+    noFoodMerged.days['2026-12-19'].length === 0 && noFoodMerged.days['2026-12-18'].map(e => e._id).join(',') === 'f19only',
+    JSON.stringify(noFoodMerged.days));
+
+  // Compact plan across multiple gaps + sync merge does not duplicate entries (never moves forward)
+  const gapSnap = {
+    days: {
+      '2026-12-19': [{ _id: 'g19', name: 'D19', kcal: 1600, updatedAt: tOld }],
+      '2026-12-20': [{ _id: 'g20', name: 'D20', kcal: 1800, updatedAt: tOld }],
+      '2026-12-22': [{ _id: 'g22', name: 'D22', kcal: 2100, updatedAt: tOld }]
+    },
+    meta: { '2026-12-19': tOld, '2026-12-20': tOld, '2026-12-22': tOld },
+    tombstones: {}, clears: {}, workouts: {}, wkMeta: {},
+    weights: {}, wMeta: {}, measures: {}, mMeta: {}, suppLog: {}, sMeta: {}, nudges: {}, nMeta: {},
+    activeDate: '2026-12-22'
+  };
+  const gapRemote = JSON.parse(JSON.stringify(gapSnap));
+  const gapPlan = C.buildCompactPlan(gapSnap, { fromDate: '2026-12-18', toDate: '2026-12-22', targetEndDate: '2026-12-20', activeDate: '2026-12-22', wallDate: '2026-12-20' });
+  const gapShifted = C.applyDateShift(gapSnap, gapPlan, tShift);
+  const gapMerged = C.mergeRecordStates(gapShifted, gapRemote);
+  check('compact plan across gaps + sync merge has zero duplicated entries',
+    gapMerged.days['2026-12-18'].map(e => e._id).join(',') === 'g19' &&
+    gapMerged.days['2026-12-19'].map(e => e._id).join(',') === 'g20' &&
+    gapMerged.days['2026-12-20'].map(e => e._id).join(',') === 'g22' &&
+    gapMerged.days['2026-12-22'].length === 0,
+    JSON.stringify(gapMerged.days));
 })();
 
 // ---- summary ----

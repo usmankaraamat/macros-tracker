@@ -955,7 +955,7 @@ function openDateShiftSheet(){
       const res = LedgerCore.applyDateShift(snap, currentPlan);
       applySnapshotToStorage(res);
       initFoods(); load(); updateDayLabel(); render();
-      durableMirrorNow(); scheduleSync();
+      durableMirrorNow(); if (syncConfigured()) syncNow(); else scheduleSync();
       close(true);
       toast(`Moved ${currentPlan.moves.length} day${currentPlan.moves.length===1?'':'s'} · active day is now ${prettyDate(ACTIVE_DATE)}`, { tone: 'good' });
     };

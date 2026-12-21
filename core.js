@@ -3093,6 +3093,7 @@
   function applyDateShift(snapshot, plan, nowIso) {
     const clone = x => JSON.parse(JSON.stringify(x || {}));
     const now = nowIso || new Date().toISOString();
+    const nowMs = Number.isFinite(Date.parse(now)) ? Date.parse(now) : Date.now();
     const out = {
       days: clone(snapshot.days),
       meta: clone(snapshot.meta),
@@ -3121,43 +3122,72 @@
       suppLog: clone(snapshot.suppLog),
       nudges: clone(snapshot.nudges)
     };
+    const maxStampOn = d => {
+      let mx = 0;
+      const bump = v => { const t = typeof v === 'string' ? Date.parse(v) : NaN; if (Number.isFinite(t) && t > mx) mx = t; };
+      bump(out.meta[d]); bump(out.clears[d]); bump(out.wkMeta[d]);
+      bump(out.wMeta[d]); bump(out.mMeta[d]); bump(out.sMeta[d]); bump(out.nMeta[d]);
+      if (Array.isArray(orig.days[d])) orig.days[d].forEach(e => bump(recordStamp(e, out.meta[d])));
+      if (Array.isArray(out.tombstones[d])) out.tombstones[d].forEach(t => bump(t && t.deletedAt));
+      const ow = orig.workouts[d];
+      if (ow) {
+        bump(ow.updatedAt); bump(ow.endedAt); bump(ow.startedAt);
+        Object.values(ow._tombstones || {}).forEach(bump);
+        (ow.exercises || []).forEach(ex => {
+          if (!ex) return;
+          bump(recordStamp(ex, out.wkMeta[d]));
+          (ex.sets || []).forEach(st => { if (st) bump(recordStamp(st, out.wkMeta[d])); });
+        });
+      }
+      return mx;
+    };
+    // Strictly ordered clearAt < writeAt (> every prior stamp on date d) so sync merges
+    // kill replaced remote entries <= clearAt while keeping newly shifted entries at writeAt.
+    const stampPairFor = d => {
+      const oldMax = maxStampOn(d);
+      const clearMs = Math.max(nowMs - 1, oldMax);
+      const writeMs = Math.max(nowMs, clearMs + 1);
+      return { clearAt: new Date(clearMs).toISOString(), writeAt: new Date(writeMs).toISOString() };
+    };
+    const mergeTombList = (existing, items, stamp) => {
+      const by = tombMap(existing);
+      (items || []).forEach(e => {
+        if (e && e._id && (!by[e._id] || stamp > by[e._id])) by[e._id] = stamp;
+      });
+      return Object.keys(by).map(id => ({ id, deletedAt: by[id] }));
+    };
     // Vacated dates: clear with tombstones/sentinels so sync propagates the removal cleanly.
     sourceSet.forEach(from => {
       if (destSet.has(from)) return;
+      const { writeAt } = stampPairFor(from);
       if (Array.isArray(orig.days[from]) && orig.days[from].length) {
-        const tl = (out.tombstones[from] || []).slice();
-        orig.days[from].forEach(e => {
-          if (e && e._id) {
-            const old = tl.find(t => t.id === e._id);
-            if (old) old.deletedAt = now; else tl.push({ id: e._id, deletedAt: now });
-          }
-        });
-        out.tombstones[from] = tl;
-        out.clears[from] = now;
+        out.tombstones[from] = mergeTombList(out.tombstones[from], orig.days[from], writeAt);
+        out.clears[from] = writeAt;
         out.days[from] = [];
-        out.meta[from] = now;
+        out.meta[from] = writeAt;
       }
       if (orig.workouts[from]) {
         const ow = orig.workouts[from];
         const tm = Object.assign({}, ow._tombstones || {});
         (ow.exercises || []).forEach(ex => {
           const eid = ex && (ex._id || ex.id);
-          if (eid) tm[eid] = now;
-          (ex && ex.sets || []).forEach(st => { if (st && st._id) tm[st._id] = now; });
+          if (eid) tm[eid] = writeAt;
+          (ex && ex.sets || []).forEach(st => { if (st && st._id) tm[st._id] = writeAt; });
         });
-        out.workouts[from] = { date: from, _id: 'workout_' + from, exercises: [], _tombstones: tm, updatedAt: now };
-        out.wkMeta[from] = now;
+        out.workouts[from] = { date: from, _id: 'workout_' + from, exercises: [], _tombstones: tm, updatedAt: writeAt };
+        out.wkMeta[from] = writeAt;
       }
-      if (orig.weights[from] != null) { out.weights[from] = null; out.wMeta[from] = now; }
-      if (orig.measures[from] && Object.keys(orig.measures[from]).length) { out.measures[from] = {}; out.mMeta[from] = now; }
-      if (Array.isArray(orig.suppLog[from]) && orig.suppLog[from].length) { out.suppLog[from] = []; out.sMeta[from] = now; }
-      if (orig.nudges[from] != null) { out.nudges[from] = null; out.nMeta[from] = now; }
+      if (orig.weights[from] != null) { out.weights[from] = null; out.wMeta[from] = writeAt; }
+      if (orig.measures[from] && Object.keys(orig.measures[from]).length) { out.measures[from] = {}; out.mMeta[from] = writeAt; }
+      if (Array.isArray(orig.suppLog[from]) && orig.suppLog[from].length) { out.suppLog[from] = []; out.sMeta[from] = writeAt; }
+      if (orig.nudges[from] != null) { out.nudges[from] = null; out.nMeta[from] = writeAt; }
     });
-    // Destination dates: clear destination if it was only a source; merge if it had unshifted data.
+    // Destination dates: replace with clearAt<writeAt tombstones if also a source; merge if unshifted data.
     plan.moves.forEach(m => {
       const { from, to } = m;
       const delta = daysBetween(to, from);
       const keepDest = !sourceSet.has(to);
+      const { clearAt, writeAt } = stampPairFor(to);
       // Food
       if (Array.isArray(orig.days[from]) && orig.days[from].length) {
         const moved = orig.days[from].map(e => {
@@ -3165,80 +3195,107 @@
           if (ne.at) ne.at = shiftIsoDate(ne.at, delta);
           if (ne.eatenAt) ne.eatenAt = shiftIsoDate(ne.eatenAt, delta);
           if (ne.loggedAt) ne.loggedAt = shiftIsoDate(ne.loggedAt, delta);
-          ne.updatedAt = now;
+          ne.updatedAt = writeAt;
           return ne;
         });
         const movedIds = new Set(moved.map(e => e._id).filter(Boolean));
-        if (out.clears[to]) delete out.clears[to];
-        if (Array.isArray(out.tombstones[to])) {
-          const left = out.tombstones[to].filter(t => !movedIds.has(t.id));
-          if (left.length) out.tombstones[to] = left; else delete out.tombstones[to];
+        if (!keepDest) {
+          const oldDest = Array.isArray(orig.days[to]) ? orig.days[to] : [];
+          const tl = mergeTombList(out.tombstones[to], oldDest, clearAt).filter(t => !movedIds.has(t.id));
+          if (tl.length) out.tombstones[to] = tl; else delete out.tombstones[to];
+          out.clears[to] = clearAt;
+          out.days[to] = moved;
+        } else {
+          if (out.clears[to]) delete out.clears[to];
+          if (Array.isArray(out.tombstones[to])) {
+            const left = out.tombstones[to].filter(t => !movedIds.has(t.id));
+            if (left.length) out.tombstones[to] = left; else delete out.tombstones[to];
+          }
+          out.days[to] = (Array.isArray(out.days[to]) && out.days[to].length)
+            ? out.days[to].concat(moved)
+            : moved;
         }
-        out.days[to] = (keepDest && Array.isArray(out.days[to]) && out.days[to].length)
-          ? out.days[to].concat(moved)
-          : moved;
-        out.meta[to] = now;
+        out.meta[to] = writeAt;
       } else if (!keepDest && orig.days[to]) {
-        out.days[to] = []; out.clears[to] = now; out.meta[to] = now;
+        if (Array.isArray(orig.days[to]) && orig.days[to].length) {
+          out.tombstones[to] = mergeTombList(out.tombstones[to], orig.days[to], writeAt);
+        }
+        out.days[to] = []; out.clears[to] = writeAt; out.meta[to] = writeAt;
       }
       // Workout
+      const buildReplacedWkTm = stamp => {
+        const ow = orig.workouts[to];
+        const tm = Object.assign({}, (ow && ow._tombstones) || {});
+        if (ow) {
+          (ow.exercises || []).forEach(ex => {
+            const eid = ex && (ex._id || ex.id);
+            if (eid) tm[eid] = stamp;
+            (ex && ex.sets || []).forEach(st => { if (st && st._id) tm[st._id] = stamp; });
+          });
+        }
+        return tm;
+      };
       if (orig.workouts[from] && Array.isArray(orig.workouts[from].exercises) && orig.workouts[from].exercises.length) {
         const mw = clone(orig.workouts[from]);
         mw.date = to;
         mw._id = 'workout_' + to;
         if (mw.startedAt) mw.startedAt = shiftIsoDate(mw.startedAt, delta);
         if (mw.endedAt) mw.endedAt = shiftIsoDate(mw.endedAt, delta);
-        mw.updatedAt = now;
-        mw._tombstones = {};
+        mw.updatedAt = writeAt;
+        const incomingTm = keepDest ? {} : buildReplacedWkTm(clearAt);
         (mw.exercises || []).forEach(ex => {
           if (!ex) return;
-          ex.updatedAt = now;
+          ex.updatedAt = writeAt;
           if (ex.loggedAt) ex.loggedAt = shiftIsoDate(ex.loggedAt, delta);
+          const eid = ex._id || ex.id;
+          if (eid) delete incomingTm[eid];
           (ex.sets || []).forEach(st => {
             if (!st) return;
-            st.updatedAt = now;
+            st.updatedAt = writeAt;
             if (st.loggedAt) st.loggedAt = shiftIsoDate(st.loggedAt, delta);
+            if (st._id) delete incomingTm[st._id];
           });
         });
+        mw._tombstones = incomingTm;
         out.workouts[to] = (keepDest && out.workouts[to] && Array.isArray(out.workouts[to].exercises) && out.workouts[to].exercises.length)
-          ? mergeWorkoutDay(out.workouts[to], mw, out.wkMeta[to] || '', now)
+          ? mergeWorkoutDay(out.workouts[to], mw, out.wkMeta[to] || '', writeAt)
           : mw;
-        out.wkMeta[to] = now;
+        out.wkMeta[to] = writeAt;
       } else if (!keepDest && orig.workouts[to]) {
-        out.workouts[to] = { date: to, _id: 'workout_' + to, exercises: [], _tombstones: {}, updatedAt: now };
-        out.wkMeta[to] = now;
+        out.workouts[to] = { date: to, _id: 'workout_' + to, exercises: [], _tombstones: buildReplacedWkTm(writeAt), updatedAt: writeAt };
+        out.wkMeta[to] = writeAt;
       }
       // Weight
       if (+(orig.weights[from]) > 0) {
         out.weights[to] = orig.weights[from];
-        out.wMeta[to] = now;
+        out.wMeta[to] = writeAt;
       } else if (!keepDest && orig.weights[to] != null) {
-        out.weights[to] = null; out.wMeta[to] = now;
+        out.weights[to] = null; out.wMeta[to] = writeAt;
       }
       // Measures
       if (orig.measures[from] && typeof orig.measures[from] === 'object' && Object.keys(orig.measures[from]).length) {
         out.measures[to] = (keepDest && out.measures[to] && typeof out.measures[to] === 'object')
           ? Object.assign({}, out.measures[to], orig.measures[from])
           : clone(orig.measures[from]);
-        out.mMeta[to] = now;
+        out.mMeta[to] = writeAt;
       } else if (!keepDest && orig.measures[to] && Object.keys(orig.measures[to]).length) {
-        out.measures[to] = {}; out.mMeta[to] = now;
+        out.measures[to] = {}; out.mMeta[to] = writeAt;
       }
       // SuppLog
       if (Array.isArray(orig.suppLog[from]) && orig.suppLog[from].length) {
         out.suppLog[to] = (keepDest && Array.isArray(out.suppLog[to]) && out.suppLog[to].length)
           ? Array.from(new Set(out.suppLog[to].concat(orig.suppLog[from])))
           : orig.suppLog[from].slice();
-        out.sMeta[to] = now;
+        out.sMeta[to] = writeAt;
       } else if (!keepDest && Array.isArray(orig.suppLog[to]) && orig.suppLog[to].length) {
-        out.suppLog[to] = []; out.sMeta[to] = now;
+        out.suppLog[to] = []; out.sMeta[to] = writeAt;
       }
       // Nudges
       if (orig.nudges[from] != null) {
         out.nudges[to] = clone(orig.nudges[from]);
-        out.nMeta[to] = now;
+        out.nMeta[to] = writeAt;
       } else if (!keepDest && orig.nudges[to] != null) {
-        out.nudges[to] = null; out.nMeta[to] = now;
+        out.nudges[to] = null; out.nMeta[to] = writeAt;
       }
     });
     return out;
