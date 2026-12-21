@@ -1,7 +1,7 @@
 // Service worker for Eatify PWA.
 // Scope is /macros-tracker/ — all cached paths are relative to this file's location,
 // so they resolve correctly under the repo subpath without hardcoding the origin.
-const CACHE = 'eatify-v124';
+const CACHE = 'eatify-v127';
 const FONT_CACHE = 'ledger-fonts-v1';
 const SHELL = [
   './',
@@ -84,18 +84,20 @@ self.addEventListener('fetch', e => {
     return;
   }
 
-  // Never cache API traffic (USDA / Gemini / Supabase sync) — always hit the
-  // network, so a stale answer can never be mistaken for a fresh one.
-  if (url.hostname.includes('api.') || url.hostname.includes('googleapis') ||
-      url.hostname.includes('nal.usda.gov') || url.hostname.includes('supabase') ||
-      url.hostname.includes('openrouter.ai')) {
-    return; // let it go to network normally
+  // Never cache cross-origin API traffic (Supabase / USDA / Gemini / OpenRouter / custom domains)
+  // or the dev test runner (tests.html).
+  if (url.origin !== self.location.origin || url.pathname.endsWith('/tests.html')) {
+    return;
   }
 
-  // App shell: cache-first, fall back to network, update the cache on success.
+  // App shell: cache-first (ignoring search params), fall back to network, update cache on success.
   e.respondWith(
-    caches.match(e.request).then(cached => {
+    caches.match(e.request, { ignoreSearch: true }).then(cached => {
       if (cached) return cached;
+      if (e.request.mode === 'navigate') {
+        return fetch(e.request).catch(() => caches.match('./index.html')
+          .then(r => r || new Response('Offline and not cached.', {status: 504, statusText: 'Offline'})));
+      }
       // The miss path revalidates for the same reason install does: without it, a file
       // that is not in SHELL gets stored from the HTTP cache and inherits the staleness.
       return fetch(new Request(e.request, {cache: 'no-cache'})).then(resp => {

@@ -13,14 +13,17 @@ function setProductAnalyticsEnabled(enabled){
   try { localStorage.setItem(PRODUCT_ANALYTICS_KEY, enabled ? 'true' : 'false'); } catch(e){}
 }
 function productInstallId(){
+  const make = () => (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+    ? crypto.randomUUID()
+    : (typeof newRecordId === 'function' ? newRecordId('inst') : 'inst_' + Date.now().toString(36) + Math.random().toString(36).slice(2));
   try {
     let id = localStorage.getItem(PRODUCT_INSTALL_KEY);
-    if (!/^[0-9a-f-]{36}$/i.test(id || '')) {
-      id = crypto.randomUUID();
+    if (!/^[0-9a-z_-]{12,64}$/i.test(id || '')) {
+      id = make();
       localStorage.setItem(PRODUCT_INSTALL_KEY, id);
     }
     return id;
-  } catch(e){ return crypto.randomUUID(); }
+  } catch(e){ return make(); }
 }
 function productDay(){ return new Date().toISOString().slice(0,10); }
 function productActivated(){

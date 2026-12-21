@@ -36,9 +36,9 @@ export async function release(userId: string, feature: string) {
 }
 export function quotaError(request: Request, quota: Record<string, unknown>, noun: string) {
   const message = quota.reason === 'user_limit'
-    ? `Today's hosted ${noun} allowance is used. Add your own key under Advanced providers or try again tomorrow.`
+    ? `Today's hosted ${noun} allowance is used. Add your own key under Settings → Food logging & AI → Use your own API keys (advanced), or try again tomorrow.`
     : quota.reason === 'global_limit'
-      ? `Hosted ${noun} is at its safety limit today. Add your own key under Advanced providers or try again tomorrow.`
+      ? `Hosted ${noun} is at its safety limit today. Add your own key under Settings → Food logging & AI → Use your own API keys (advanced), or try again tomorrow.`
       : `Hosted ${noun} is temporarily unavailable.`;
   return json(request, { error: 'quota_exhausted', message, quota }, 429);
 }

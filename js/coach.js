@@ -52,8 +52,8 @@ function coachTemplateIds(){
   return ids;
 }
 function coachPlanFor(date){
-  const ps = plannerSettings(), day = coachDay(date), cal = coachCalendarIds();
-  const key = JSON.stringify([date, ps.settings, day.feel, day.swaps, cal]);
+  const ps = plannerSettings(), day = coachDay(date), cal = coachCalendarIds(), tpl = coachTemplateIds();
+  const key = JSON.stringify([date, ps.settings, day.feel, day.swaps, cal, tpl]);
   if (coachPlan && coachPlan.key === key) return coachPlan;
   let out;
   try{
@@ -62,13 +62,35 @@ function coachPlanFor(date){
     const intake = yesterdayIntake(date);
     if (intake) input.intake = intake;
     out = LedgerPlanner.planToday({ workouts: allWorkouts(), catalogue: exerciseCatalog(), weights: weightSeries(),
-      today: date, config: ps.config, readinessInput: input, template: coachTemplateIds() });
+      today: date, config: ps.config, readinessInput: input, template: tpl });
   }catch(e){ console.warn('planner failed', e); coachPlan = { key, failed: true, date }; return coachPlan; }
   const ctx = { index: out.index, state: out.state, readiness: out.readiness, config: ps.config, model: out.model };
+  const baseIds = new Set(out.session.items.map(x => x.id));
+  const usedIds = new Set();
   out.items = out.session.items.map(it => {
     const to = day.swaps[it.id];
-    return (to && LedgerPlanner.swapItem(it, to, ctx)) || it;
+    const sw = (to && !usedIds.has(to) && (!baseIds.has(to) || to === it.id)) ? LedgerPlanner.swapItem(it, to, ctx) : null;
+    const chosen = sw || it;
+    usedIds.add(chosen.id);
+    return chosen;
   });
+  // Keep session minutes & muscles in sync after swaps.
+  if (Object.keys(day.swaps || {}).length && out.items.length){
+    const T = ps.config.timing;
+    const drill = out.items.some(it => it.block === 'legs') ? T.drillMin : 0;
+    const mins = T.warmupMin + drill + out.items.reduce((sum, it) => {
+      const rest = T.restSec[it.pattern === 'compound' ? 'compound' : 'isolation'];
+      return sum + (it.sets * (T.workSec + rest) + T.changeoverSec) / 60;
+    }, 0);
+    const mus = {};
+    out.items.forEach(it => {
+      const inf = out.state.lifts[it.id] && out.state.lifts[it.id].info;
+      if (inf && inf.muscles) Object.keys(inf.muscles).forEach(g => {
+        mus[g] = Math.round(((mus[g] || 0) + it.sets * inf.muscles[g]) * 10) / 10;
+      });
+    });
+    out.session = Object.assign({}, out.session, { minutes: Math.round(mins), muscles: mus });
+  }
   out.changes = cal.length ? LedgerPlanner.planChanges(cal, { items: out.items }, out.readiness) : [];
   Object.assign(out, { key, date, ctx, calendarIds: cal, settings: ps, day,
     dayOff: out.readiness.reasons.some(r => r.code === 'NOT_A_TRAINING_DAY') });
@@ -96,7 +118,7 @@ function coachSwapHTML(c, it, xi){
   const orig = it.swappedFrom ? it.swappedFrom.id : it.id;
   let alts = [];
   // Lifts already on today's list are not offered: one lift, one card.
-  try{ alts = LedgerPlanner.alternatives(orig, c.ctx, 8)
+  try{ alts = LedgerPlanner.alternatives(orig, c.ctx, 8, { item: it })
     .filter(a => (a.available || a.blocked === 'RARELY_DONE') && !c.items.some(x => x.id === a.id)); }catch(e){}
   const opts = alts.slice(0, 3).map(a => `<button type="button" class="sm ghost" data-cswap="${xi}" data-to="${escapeAttr(a.id)}">${escapeHtml(a.name)}${a.available ? '' : ' <span class="ink-dim">(rarely done)</span>'}</button>`);
   if (it.swappedFrom) opts.push(`<button type="button" class="sm ghost" data-cswap="${xi}" data-to="">Back to ${escapeHtml(it.swappedFrom.name)}</button>`);
@@ -111,7 +133,7 @@ function bindCoachSwaps(el, c){
       const day = coachDay(c.date);
       if (b.dataset.to) day.swaps[orig] = b.dataset.to; else delete day.swaps[orig];
       saveCoachDay(day);
-      renderCoach(); renderLiftSession(allWorkouts(), weightSeries());
+      renderCoach(); renderCoachWeek(); renderLiftSession(allWorkouts(), weightSeries());
     };
   });
 }
@@ -145,8 +167,13 @@ function renderCoach(){
   const hasSession = !c.dayOff && !c.session.rest && c.items.length > 0;
   // One record a day for the live day, so the nudge log knows the advice was seen even when no
   // button is pressed. Pressing a button rewrites it with the choice.
-  if (VIEW_DATE === ACTIVE_DATE && !nudgeLog()[VIEW_DATE])
-    recordNudge(VIEW_DATE, Object.assign(LedgerPlanner.nudgeRecord(rd, { items: c.items, muscles: c.session.muscles }), { choice: null }));
+  // Passive view: save locally without firing a sync storm during render. Explicit choice buttons call recordNudge() + scheduleSync().
+  if (VIEW_DATE === ACTIVE_DATE && !nudgeLog()[VIEW_DATE]){
+    const m = nudgeLog(), meta = nudgeLogMeta();
+    m[VIEW_DATE] = Object.assign(LedgerPlanner.nudgeRecord(rd, { items: c.items, muscles: c.session.muscles }), { choice: null });
+    meta[VIEW_DATE] = new Date().toISOString();
+    saveNudgeLog(m, meta);
+  }
   el.hidden = false;
   const strip = `<button type="button" class="rd-strip rd-${tone}" id="rdToggle" aria-expanded="${coachOpen}" aria-controls="rdCard">
       <i class="rd-dot" aria-hidden="true"></i><b>${escapeHtml(rd.headline)}</b><span>${coachOpen ? 'less ‹' : 'why ›'}</span></button>`;
@@ -164,21 +191,23 @@ function renderCoach(){
     const calName = id => { let n = null; liftPlanDay().forEach(sx => (sx.exercises||[]).forEach(x => { if (!n && planLiftName(x.name).id === id) n = planLiftName(x.name).log; })); return n; };
     const nameOf = id => (c.state.lifts[id] && c.state.lifts[id].name) || calName(id) || id;
     const li = c.calendarIds.length
-      ? c.changes.map(x => x.kind === 'skip' ? `<li><b>skip</b>${escapeHtml(nameOf(x.id))}</li>`
-          : x.kind === 'add' ? `<li><b>add</b>${escapeHtml(x.name)} ${escapeHtml(x.text)}${x.block === 'legs' ? ' · lower lift' : ''}${coachNotes(c, x.id)}</li>`
-          : `<li><b>cap</b>${escapeHtml(x.text)}</li>`).join('') || '<li>No changes: the calendar plan matches.</li>'
-      : c.items.map(it => `<li><b>${it.block === 'legs' ? 'lower' : 'add'}</b>${escapeHtml(it.name)} ${escapeHtml(it.prescription.text)}${coachNotes(c, it.id)}</li>`).join('');
+      ? c.changes.map(x => x.kind === 'skip' ? `<li><b>skip</b><span>${escapeHtml(nameOf(x.id))}</span></li>`
+          : x.kind === 'add' ? `<li><b>add</b><span>${escapeHtml(x.name)} ${escapeHtml(x.text)}${x.block === 'legs' ? ' · lower lift' : ''}${coachNotes(c, x.id)}</span></li>`
+          : `<li><b>cap</b><span>${escapeHtml(x.text)}</span></li>`).join('') || '<li><span>No changes: the calendar plan matches.</span></li>'
+      : c.items.map(it => `<li><b>${it.block === 'legs' ? 'lower' : 'add'}</b><span>${escapeHtml(it.name)} ${escapeHtml(it.prescription.text)}${coachNotes(c, it.id)}</span></li>`).join('');
     const dropped = c.session.dropped.length ? ` · dropped for time: ${c.session.dropped.map(d => escapeHtml(d.name)).join(', ')}` : '';
     const choice = coachChoice(c.date);
+    const keepLabel = c.calendarIds.length ? 'Train as planned' : 'Hide suggestions';
+    const keepNote = c.calendarIds.length ? 'Training as planned today.' : 'Suggestions hidden for today.';
     plan = `<div class="sub">${c.calendarIds.length ? 'Changes to today’s plan' : 'Today’s session'}</div>
       <ul class="chg">${li}</ul>
       <div class="rd-mins">About ${c.session.minutes} min of ${c.session.budget}${dropped}</div>
       ${(c.session.notes||[]).map(n => `<div class="rd-mins">${escapeHtml(n.text)}</div>`).join('')}
       <div class="btns">
         <button type="button" class="${choice === 'keep' ? 'ghost' : ''}" data-choice="use" aria-pressed="${choice === 'use'}">Use this plan</button>
-        <button type="button" class="${choice === 'keep' ? '' : 'ghost'}" data-choice="keep" aria-pressed="${choice === 'keep'}">Train as planned</button>
+        <button type="button" class="${choice === 'keep' ? '' : 'ghost'}" data-choice="keep" aria-pressed="${choice === 'keep'}">${keepLabel}</button>
       </div>
-      ${choice ? `<div class="rd-mins">${choice === 'use' ? 'Using this plan today.' : 'Training as planned today.'}</div>` : ''}`;
+      ${choice ? `<div class="rd-mins">${choice === 'use' ? 'Using this plan today.' : keepNote}</div>` : ''}`;
   } else if (!c.dayOff && c.session.rest){
     plan = `<div class="rd-mins">No session today. The logger still works if you train anyway.</div>`;
   } else if (c.dayOff){
@@ -204,7 +233,7 @@ function bindCoach(el, c){
       const day = coachDay(c.date);
       day.feel = day.feel === b.dataset.feel ? null : b.dataset.feel;
       saveCoachDay(day);
-      renderCoach(); renderLiftSession(allWorkouts(), weightSeries());
+      renderCoach(); renderCoachWeek(); renderLiftSession(allWorkouts(), weightSeries());
     };
   });
   el.querySelectorAll('[data-choice]').forEach(b => {
@@ -213,7 +242,7 @@ function bindCoach(el, c){
       recordNudge(c.date, Object.assign(rec, { choice: b.dataset.choice, choiceAt: new Date().toISOString() }));
       haptic();
       renderCoach(); renderLiftSession(allWorkouts(), weightSeries());
-      toast(b.dataset.choice === 'use' ? 'Today’s list is the generated session' : 'Keeping today’s plan');
+      toast(b.dataset.choice === 'use' ? 'Today’s list is the generated session' : (c.calendarIds.length ? 'Keeping today’s plan' : 'Suggestions hidden for today'));
     };
   });
 }
@@ -244,7 +273,8 @@ function renderCoachWeek(){
     const its = d.session.items.map(it => `${escapeHtml(it.name)} ${it.sets}×${it.prescription.reps}${it.block === 'legs' ? ' (lower)' : ''}`).join(' · ');
     return `<li><b>${label}</b><span>${its || 'light day'} <i>· ${d.session.minutes} min</i></span></li>`;
   }).join('');
-  const sum = ['chest', 'lats', 'sideDelts', 'quads', 'hamstrings'].filter(g => w.summary[g])
+  const sumKeys = Array.from(new Set((ps.settings.priorities || []).concat(['quads', 'hamstrings'])));
+  const sum = sumKeys.filter(g => w.summary[g])
     .map(g => `${escapeHtml(LedgerCore.MUSCLE_LABEL[g])} ${w.summary[g].planned}/${w.summary[g].aim}`).join(' · ');
   const warn = (w.warnings||[]).filter(x => x.code === 'DAYS_REDUCED').map(x => `<div class="rd-mins">${escapeHtml(x.why)}; planned ${x.used}.</div>`).join('');
   body.innerHTML = `<ul class="wk-list">${rows}</ul><div class="rd-mins">Planned sets: ${sum}</div>${warn}

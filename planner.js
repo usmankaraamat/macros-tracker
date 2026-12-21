@@ -215,12 +215,13 @@
   // and not a guess.
   // =====================================================================================
   function inferEquipment(name, meta, bw) {
+    if (meta && meta.equipment && meta.equipment !== 'other') return meta.equipment;
     const n = ' ' + C.normalizeName(name) + ' ';
     if (/ smith /.test(n)) return 'smith';
     if (bw || (/ bodyweight | pull up | chin up | push up | dip /.test(n) && !/ machine /.test(n))) return 'bodyweight';
+    if (/ dumbbell /.test(n)) return 'dumbbell';
     if (/ machine | pec deck | leg press | leg curl | leg extension | hack | adduction | abduction | calf raise /.test(n)) return 'machine';
     if (/ cable | rope | pulldown | pushdown | face pull | crossover /.test(n)) return 'cable';
-    if (/ dumbbell /.test(n)) return 'dumbbell';
     if (/ barbell | ez bar | bench press | deadlift | squat | overhead press | skull crusher /.test(n)) return 'barbell';
     return (meta && meta.equipment) || 'other';
   }
@@ -293,7 +294,8 @@
   const topKgOf = sets => (sets || []).reduce((m, s) => Math.max(m, +s.kg || 0), 0);
   // Axial work in a rolling window ending the day before index.today (including planned sessions).
   function boneStatus(index, days) {
-    const from = addDays(index.today, -days);
+    const span = Math.max(1, (+days || 7));
+    const from = addDays(index.today, -(span - 1));
     const ss = index.sessions.filter(s => s.date >= from);
     const ax = ss.filter(s => s.exercises.some(x => isAxialLift(index.info[x.id], topKgOf(x.sets))));
     return { sessions: ss.length, axial: ax.length, dates: ax.map(s => s.date) };
@@ -450,7 +452,12 @@
 
   function topSetOf(sets, bwKg) {
     let top = null, topLoad = -1;
-    (sets || []).forEach(s => { const l = C.setLoad(s, bwKg); if (l != null && l > topLoad) { topLoad = l; top = s; } });
+    (sets || []).forEach(s => {
+      if (!s || s.warmup) return;
+      let l = C.setLoad(s, bwKg);
+      if (l == null && s.bw) l = +s.kg || 0;
+      if (l != null && l > topLoad) { topLoad = l; top = s; }
+    });
     return top;
   }
   function metricOf(sess, cls, W) {
@@ -1147,8 +1154,14 @@
     const drill = () => items.some(it => it.block === 'legs') ? cfg.timing.drillMin : 0;
     const total = () => cfg.timing.warmupMin + drill() + items.reduce((s, it) => s + itemMinutes(it, cfg), 0);
     while (items.length > 1 && total() > cfg.sessionMinutes) {
-      let worst = 0;
-      items.forEach((it, i) => { if (it.value < items[worst].value || (it.value === items[worst].value && it.id > items[worst].id)) worst = i; });
+      // Never drop the lower compound while leaving a lower accessory orphaned.
+      const hasAcc = items.some(it => it.block === 'legs' && it.pattern !== 'compound');
+      let worst = -1;
+      items.forEach((it, i) => {
+        if (hasAcc && it.block === 'legs' && it.pattern === 'compound') return;
+        if (worst < 0 || it.value < items[worst].value || (it.value === items[worst].value && it.id > items[worst].id)) worst = i;
+      });
+      if (worst < 0) worst = 0;
       const it = items.splice(worst, 1)[0];
       dropped.push({ id: it.id, name: it.name, muscle: it.muscle, sets: it.sets, value: it.value, code: 'TIME_BUDGET' });
     }
@@ -1173,7 +1186,12 @@
     const out = [];
     (plannedIds || []).forEach(id => { if (gen.indexOf(id) < 0) out.push({ kind: 'skip', id: id, why: (readinessOut && readinessOut.modifiers.avoid[id]) || 'NOT_SELECTED' }); });
     (session.items || []).forEach(it => { if ((plannedIds || []).indexOf(it.id) < 0) out.push({ kind: 'add', id: it.id, name: it.name, text: it.prescription.text, block: it.block }); });
-    if (readinessOut && readinessOut.modifiers.rirExtra > 0) out.push({ kind: 'cap', text: 'compounds at ' + (session.items.filter(i => i.pattern === 'compound')[0] || { prescription: { rirCap: '?' } }).prescription.rirCap + ' reps in reserve' });
+    if (readinessOut && readinessOut.modifiers.rirExtra > 0) {
+      const comp = session.items.filter(i => i.pattern === 'compound')[0];
+      const iso = session.items[0];
+      if (comp) out.push({ kind: 'cap', text: 'compounds at ' + comp.prescription.rirCap + ' reps in reserve' });
+      else if (iso) out.push({ kind: 'cap', text: 'lifts at ' + iso.prescription.rirCap + ' reps in reserve' });
+    }
     return out;
   }
 
@@ -1242,7 +1260,7 @@
     let options = [];
     for (let k = n; k >= 1 && !options.length; k--) {
       options = chooseTrainingDays(k, state0.consecutive, state0.daysSinceLast, cfg.maxConsecutiveDays, todayAllowed, allowedMask);
-      if (options.length && k < n) warnings.push({ code: 'DAYS_REDUCED', asked: n, used: k, why: `${n} days do not fit your training days without more than ${cfg.maxConsecutiveDays} in a row` });
+      if (options.length && k < n) warnings.push({ code: 'DAYS_REDUCED', asked: n, used: k, why: `Only ${k} of ${n} planned days fit your available training days this week` });
     }
     // The owner can fix the days himself (offsets from today, 0..6); the rest still applies.
     if (Array.isArray(input.trainDays)) {
@@ -1305,11 +1323,25 @@
   // =====================================================================================
   // 9. Alternatives: the next best lifts for the same muscle, same movement family first.
   // =====================================================================================
-  function alternatives(liftId, ctx, n) {
+  function alternatives(liftId, ctx, n, opts) {
+    const o = opts || {};
     const cfg = resolveConfig(ctx.config);
     const state = ctx.state, l = state.lifts[liftId];
     if (!l || !l.info.primary) return [];
-    const cands = candidatesFor(l.info.primary, state, ctx.index, cfg, ctx.model, { avoid: (ctx.readiness && ctx.readiness.modifiers.avoid) || {} })
+    const item = o.item || null;
+    const candOpts = {
+      avoid: (ctx.readiness && ctx.readiness.modifiers.avoid) || {},
+      chosen: o.chosen || undefined,
+      inclineToday: o.inclineToday,
+      flatThisWeek: o.flatThisWeek
+    };
+    if (item && item.block === 'legs') {
+      if (item.pattern === 'compound') candOpts.lowerCompoundOnly = true;
+      else candOpts.accessoryOnly = true;
+    } else if (item && item.block !== 'legs') {
+      candOpts.noLower = true;
+    }
+    const cands = candidatesFor(l.info.primary, state, ctx.index, cfg, ctx.model, candOpts)
       .filter(c => c.id !== liftId);
     cands.forEach(c => {
       c.sameFamily = c.lift.info.family === l.info.family;
@@ -1411,19 +1443,23 @@
   // matchExercise finds it. Returns a new catalogue; the input is untouched. Notes after "—"
   // or "(" are dropped, as linkCandidates does. Unknown id or empty name: null.
   function linkAlias(catalogue, id, calendarName) {
-    const bare = String(calendarName || '').replace(/\s*[—(].*$/, '').trim() || String(calendarName || '').trim();
+    const full = String(calendarName || '');
+    const bare = full.replace(/\s*[—(].*$/, '').trim() || full.trim();
+    const wide = full.replace(/\s*—.*$/, '').replace(/[()]/g, ' ').replace(/\s+/g, ' ').trim();
     if (!bare || !(catalogue || []).some(c => c && c.id === id)) return null;
     const q = C.normalizeName(bare);
+    const qw = C.normalizeName(wide);
+    const hasQualifier = qw && qw !== q;
     return catalogue.map(c => {
       if (!c || c.id !== id) return c;
       const aliases = (c.aliases || []).slice();
       const has = t => aliases.some(a => C.normalizeName(a) === C.normalizeName(t));
-      if (C.normalizeName(c.name) !== q) { if (!has(bare)) aliases.push(bare); }
-      else {
-        // The bare wording is already this lift's own name, so it could never record the choice:
-        // keep the bracket ("Incline Barbell Press (Smith)") as the alias instead.
-        const wide = String(calendarName || '').replace(/\s*—.*$/, '').replace(/[()]/g, ' ').replace(/\s+/g, ' ').trim();
-        if (C.normalizeName(wide) !== q && !has(wide)) aliases.push(wide);
+      const seeded = seedAliases(c.id);
+      if (hasQualifier) {
+        // Keep bracketed qualifier ("Incline Barbell Press Smith") so plain bare names aren't hijacked.
+        if (C.normalizeName(c.name) !== qw && !has(wide)) aliases.push(wide);
+      } else if (C.normalizeName(c.name) !== q) {
+        if (!has(bare) && seeded.indexOf(q) < 0) aliases.push(bare);
       }
       return Object.assign({}, c, { aliases: aliases });
     });
@@ -1590,7 +1626,7 @@
     if (new Set(s.priorities).size !== s.priorities.length) e.push('Each priority muscle can be picked once.');
     if (!(Number.isInteger(s.daysPerWeek) && s.daysPerWeek >= 3 && s.daysPerWeek <= 5)) e.push('Days per week must be 3, 4 or 5.');
     if (!s.availableWeekdays.length) e.push('Tick at least one weekday you can train on.');
-    else if (Number.isInteger(s.daysPerWeek) && s.availableWeekdays.length < Math.min(3, s.daysPerWeek)) e.push(`Tick at least ${Math.min(3, s.daysPerWeek)} weekdays.`);
+    else if (Number.isInteger(s.daysPerWeek) && s.availableWeekdays.length < s.daysPerWeek) e.push(`Tick at least ${s.daysPerWeek} weekdays for ${s.daysPerWeek} days a week.`);
     // Debt is rolling with age decay (v2): a missed day carries over instead of resetting on Monday.
     const v = validateConfig({ priorities: s.priorities, daysPerWeek: { min: 3, max: 5, preferred: s.daysPerWeek },
       availableWeekdays: s.availableWeekdays, restMode: s.restMode, sessionMinutes: s.sessionMinutes, weekStart: null, phase: PHASES.indexOf(s.phase) < 0 ? 'bulk' : s.phase,
@@ -1622,7 +1658,8 @@
       row(m.label, m.daysSince, m.minGap, m.deficit);
     });
     const legs = LEG_MUSCLES.map(g => state.muscles[g]);
-    const legDays = legs.some(m => m.daysSince == null) ? null : Math.max.apply(null, legs.map(m => m.daysSince));
+    const loggedLegs = legs.map(m => m.daysSince).filter(d => d != null);
+    const legDays = loggedLegs.length ? Math.min.apply(null, loggedLegs) : null;
     LEG_MUSCLES.forEach(g => { seen[g] = 1; });
     row('Legs', legDays, lowerGapDays(cfg), r1(legs.reduce((a, m) => a + m.deficit, 0)));
     MUSCLES.forEach(g => {
@@ -1638,11 +1675,26 @@
     const cfg = resolveConfig(ctx.config);
     const l = ctx.state.lifts[altId];
     if (!l) return null;
-    const raw = prescribe(l, cfg, item.prescription.rirCap, item.sets, item.block === 'legs');
-    const rx = ctx.index ? applyRules(l, raw, cfg, ctx.index, { lowerSlot: item.block === 'legs' }).rx : raw;
-    return Object.assign({}, item, { id: l.id, name: l.name, pattern: l.info.pattern, movement: l.info.movement,
-      equipment: l.info.equipment, prescription: rx, swappedFrom: { id: item.id, name: item.name },
-      reasonText: `swapped in for ${item.name}; ` + liftReasonText(l, item.muscle, null, ctx.state.muscles[item.muscle]) });
+    const isLeg = item.block === 'legs';
+    const rirCap = isLegExtension(l.info) ? Math.max(item.prescription.rirCap, 2) : item.prescription.rirCap;
+    const raw = prescribe(l, cfg, rirCap, item.sets, isLeg);
+    const safe = ctx.index ? applyRules(l, raw, cfg, ctx.index, { lowerSlot: isLeg }) : { rx: raw, codes: [] };
+    const rules = safe.codes.slice();
+    if (isLegExtension(l.info)) rules.push('KNEE_EXT_2_SHORT');
+    if (isLegPress(l.info)) rules.push('FEET_HIGH');
+    if (isLeg && l.info.pattern === 'compound') rules.unshift('LOWER_SLOT');
+    if (isLeg && l.info.pattern !== 'compound') rules.unshift('LOWER_ACCESSORY');
+    const swapped = Object.assign({}, item, {
+      id: l.id, name: l.name, pattern: l.info.pattern, movement: l.info.movement,
+      equipment: l.info.equipment, prescription: safe.rx,
+      rules: rules,
+      notes: rules.map(c => REASON_WORDS[c]).filter(Boolean),
+      window: ctx.model ? effectiveWindow(ctx.model, cfg, l.id, l.info.primary) : item.window,
+      swappedFrom: { id: item.id, name: item.name },
+      reasonText: `swapped in for ${item.name}; ` + liftReasonText(l, item.muscle, null, ctx.state.muscles[item.muscle])
+    });
+    swapped.minutes = r1(itemMinutes(swapped, cfg));
+    return swapped;
   }
 
   return {

@@ -20,20 +20,29 @@ Deno.serve(async (request: Request) => {
     return json(request, { error: 'That request is too large. Shorten the text or use a smaller photo.' }, 400);
   }
 
-  const quota = await reserve(user.id, 'eatify_ai');
+  const model = (typeof body.model === 'string' && body.model.trim() && /^[a-z0-9._-]+$/i.test(body.model.trim()))
+    ? body.model.trim()
+    : '';
+  let quota;
+  try { quota = await reserve(user.id, 'eatify_ai'); }
+  catch (error) { return json(request, { error: (error as Error).message || 'Quota unavailable.' }, 503); }
   const usingPersonal = !quota.allowed && Boolean(personalKey);
   if (!quota.allowed && !usingPersonal) return quotaError(request, quota, 'AI analyses');
   const key = usingPersonal ? personalKey : Deno.env.get('GEMINI_API_KEY');
+  const useModel = (usingPersonal && model) ? model : MODEL;
   if (!key) { if (!usingPersonal) await release(user.id, 'eatify_ai'); return json(request, { error: 'Hosted AI is not configured yet.' }, 503); }
 
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 20000);
   try {
     const parts: Array<Record<string, unknown>> = [];
     if (image) parts.push({ inline_data: { mime_type: 'image/jpeg', data: image } });
     parts.push({ text: prompt });
-    const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(MODEL)}:generateContent`, {
+    const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(useModel)}:generateContent`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
       body: JSON.stringify({ contents: [{ parts }], generationConfig: { responseMimeType: 'application/json', temperature: 0, maxOutputTokens: 8192 } }),
+      signal: ctrl.signal,
     });
     const envelope = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(`Gemini ${response.status}`);
@@ -41,11 +50,13 @@ Deno.serve(async (request: Request) => {
     if (!text) throw new Error('Gemini returned no content.');
     return json(request, {
       text,
-      via: `${usingPersonal ? 'Personal' : 'Hosted'} Gemini · ${MODEL}`,
+      via: `${usingPersonal ? 'Personal' : 'Hosted'} Gemini · ${useModel}`,
       ...(usingPersonal ? { personal: true } : { quota: { used: quota.used, limit: quota.daily_limit, resetAt: quota.reset_at } }),
     });
   } catch (error) {
     if (!usingPersonal) await release(user.id, 'eatify_ai');
     return json(request, { error: (error as Error).message }, 502);
+  } finally {
+    clearTimeout(timer);
   }
 });

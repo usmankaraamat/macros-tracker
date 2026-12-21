@@ -30,7 +30,8 @@ function dayBounds(){
 // totals and no date still gets the old behaviour rather than a crash.
 function dayOk(t, date){
   const b = date ? dayBounds()(date) : { floor: FLOOR, ceil: CEIL };
-  return t.kcal >= b.floor && t.kcal <= b.ceil && t.p >= P_TARGET;
+  const pt = date ? LedgerCore.resolvePTarget(P_CFG, b.floor) : P_TARGET;
+  return t.kcal >= b.floor && t.kcal <= b.ceil && t.p >= pt - 0.5;
 }
 function renderHistSummary(){
   const el = document.getElementById('histSummary');
@@ -79,19 +80,33 @@ function renderHistory(){
     btn.onclick = (ev)=>{
       ev.preventDefault(); ev.stopPropagation();          // don't toggle the <details>
       const d = days[+btn.dataset.rep];
+      const targetDate = VIEW_DATE;
       const before = ledger.slice();
+      const addedIds = [];
       let added = 0;
       d.ledger.forEach(e=>{
-        const base = e.base || DB[e.name];
+        const base = e.base || getBase(e.name);
         if (!base) return;
         if (e.base) registerFood(e.name, e.base, e.source);
-        pushEntry(computeEntry(e.name, e.grams, e.weighed, base, e.source, e.partOf));
+        const ne = computeEntry(e.name, e.grams, e.weighed, base, e.source, e.partOf);
+        pushEntry(ne);
+        if (ne._id) addedIds.push(ne._id);
         added++;
       });
       if (!added){ toast(`Nothing on ${d.date} has usable nutrition data.`, { tone:'warn' }); return; }
       haptic(); save(); render();
       toast(`Copied ${added} ${added === 1 ? 'entry' : 'entries'} from ${d.date}`,
-        { undo: ()=>{ ledger = before; save(); render(); } });
+        { undo: ()=>{
+          const now = new Date().toISOString();
+          addedIds.forEach(id => tombstoneEntry(targetDate, id, now));
+          if (VIEW_DATE === targetDate){ ledger = before; save(); render(); }
+          else {
+            const drop = new Set(addedIds);
+            let arr = []; try { arr = JSON.parse(localStorage.getItem('ledger_' + targetDate) || '[]'); } catch(err){}
+            try { localStorage.setItem('ledger_' + targetDate, JSON.stringify(arr.filter(x => !x || !drop.has(x._id)))); } catch(err){}
+            stampSyncMeta(targetDate); scheduleSync();
+          }
+        } });
     };
   });
   wrap.querySelectorAll('button[data-editday]').forEach(btn=>{
@@ -117,9 +132,11 @@ document.getElementById('wSaveBtn').onclick = ()=>{
   if (!v || v <= 0){ document.getElementById('wIn').focus(); return; }
   const map = weightsMap(), meta = weightsMeta();
   map[VIEW_DATE] = v; meta[VIEW_DATE] = new Date().toISOString();
-  saveWeights(map, meta); scheduleSync(); renderWeight(); renderWeightLog(); renderTDEE(); renderFatEstimate();
-  // A new bodyweight changes the fat/lean split, whose card lives on Logs.
-  if (typeof renderBodyFat === 'function') renderBodyFat();
+  saveWeights(map, meta); scheduleSync();
+  if (typeof invalidateBounds === 'function') invalidateBounds();
+  if (typeof applyAdaptiveCorridor === 'function') applyAdaptiveCorridor();
+  render();
+  toast('Weigh-in saved');
 };
 document.getElementById('wIn').addEventListener('keydown', e=>{ if (e.key==='Enter') document.getElementById('wSaveBtn').click(); });
 // Maintenance band rides with the targets bundle (persists + syncs); dates are ephemeral.
@@ -173,7 +190,7 @@ document.getElementById('csvBtn').onclick = ()=>{
 // Weight and intake are drawn over ONE shared date axis and stacked, so a run of
 // heavy days and the scale's answer to it line up column for column. Anything
 // that only appears in one series still sits at its true date on both.
-const TREND_W = 320, TREND_H = 104, TREND_PADL = 6, TREND_PADR = 38,
+const TREND_W = 320, TREND_H = 104, TREND_PADL = 6, TREND_PADR = 52,
       TREND_PADT = 12, TREND_PADB = 18, TREND_DAYS = 45;
 
 // Catmull-Rom → cubic-bézier: a smooth curve through the points, so the trend
@@ -395,7 +412,7 @@ function currentTDEE(){
 }
 
 function renderWeight(){
-  document.getElementById('wDate').textContent = VIEW_DATE===ACTIVE_DATE ? 'today' : VIEW_DATE;
+  document.getElementById('wDate').textContent = VIEW_DATE===ACTIVE_DATE ? 'today' : prettyDate(VIEW_DATE);
   const map = weightsMap();
   const inEl = document.getElementById('wIn');
   if (document.activeElement !== inEl) inEl.value = map[VIEW_DATE] || '';
@@ -440,10 +457,12 @@ function renderWeight(){
                                        : 'Log a morning weight to see whether the corridor is actually moving it.';
     return;
   }
-  const last = entries[entries.length-1];
+  const wSrc = (typeof TREND_START === 'string' && TREND_START) ? entries.filter(e => e.date >= TREND_START) : entries;
+  const wUse = wSrc.length >= 2 ? wSrc : entries;
+  const last = wUse[wUse.length-1];
   // Rate over the last ~3 weeks + kcal average over the same window = the verdict.
-  const recent = entries.filter(e => (Date.parse(last.date)-Date.parse(e.date))/86400000 <= 21);
-  const tr = LedgerCore.weightTrend(recent.length>=2 ? recent : entries);
+  const recent = wUse.filter(e => (Date.parse(last.date)-Date.parse(e.date))/86400000 <= 21);
+  const tr = LedgerCore.weightTrend(recent.length>=2 ? recent : wUse);
   stats.hidden = false;
   if (!tr){ stats.textContent = 'Need weigh-ins on different days for a trend.'; return; }
   const days7 = closedDays().slice(0,7);   // the open day's partial intake is not an average
@@ -489,8 +508,10 @@ function renderFatEstimate(){
   // Hydrate from state / defaults without disturbing a field being edited.
   if (document.activeElement !== lowEl)  lowEl.value  = MAINT.min > 0 ? MAINT.min : '';
   if (document.activeElement !== highEl) highEl.value = MAINT.max > 0 ? MAINT.max : '';
-  if (!endEl.value)   endEl.value   = ACTIVE_DATE;
-  if (!startEl.value) startEl.value = addDaysISO(endEl.value || ACTIVE_DATE, -6);   // default: last 7 days
+  const latestFood = closedDays()[0]?.date || '';
+  const anchorDefault = (latestFood && addDaysISO(latestFood, 3) < ACTIVE_DATE) ? latestFood : ACTIVE_DATE;
+  if (!endEl.value)   endEl.value   = anchorDefault;
+  if (!startEl.value) startEl.value = addDaysISO(endEl.value || anchorDefault, -6);   // default: last 7 days
 
   const lo=+lowEl.value||0, hi=+highEl.value||0;
   // Manual band if entered; otherwise fall back to the adaptive TDEE ± a confidence margin.
@@ -544,9 +565,11 @@ function renderFatEstimate(){
     const tr = LedgerCore.weightTrend(wIn.map(d=>({date:d, kg:+map[d]})));
     const actual = tr ? tr.ratePerWeek/7*wSpan : (+map[wIn[wIn.length-1]] - +map[wIn[0]]);
     const expected = (e.sum - ((maintLow+maintHigh)/2)*e.n)/7700;
-    const agree = Math.abs(actual-expected) < 0.4;
+    const expectedScaled = e.n > 0 && wSpan > 0 ? expected * (wSpan / e.n) : expected;
+    const agree = Math.abs(actual-expectedScaled) < 0.4;
+    const gapNote = e.n < wSpan ? ` (scaled from ${e.n} logged days)` : '';
     eva = `<span style="display:block;margin-top:5px;color:var(--graphite);border-left:2px solid var(--rule);padding-left:8px">`
-      + `Scale check: expected ${expected>=0?'+':''}${expected.toFixed(2)} kg, actual ${actual>=0?'+':''}${actual.toFixed(2)} kg`
+      + `Scale check: expected ${expectedScaled>=0?'+':''}${expectedScaled.toFixed(2)} kg${gapNote}, actual ${actual>=0?'+':''}${actual.toFixed(2)} kg`
       + ` over ${wSpan} days — ${agree?'model is tracking your weight':'diverging — logging gaps or maintenance is off'}.</span>`;
   } else if (wIn.length>=2){
     eva = `<span style="display:block;margin-top:5px;color:var(--graphite);border-left:2px solid var(--rule);padding-left:8px">`
@@ -591,7 +614,10 @@ function latestWeight(){
 function computeTDEE(){
   const kg=latestWeight();
   const formula = kg>0 ? LedgerCore.bmrMifflin(PROFILE.sex, kg, +PROFILE.height, +PROFILE.age) * (ACTIVITY_MULT[PROFILE.activity]||1.55) : 0;
-  const end=ACTIVE_DATE, start=addDaysISO(end, -27);
+  const allClosed = closedDays();
+  const lastLog = allClosed[0]?.date || '';
+  const end = (lastLog && addDaysISO(lastLog, 3) < ACTIVE_DATE) ? lastLog : ACTIVE_DATE;
+  const start = addDaysISO(end, -27);
   const map=weightsMap();
   // TREND_START drops the weigh-ins from a diet transition, whose water and glycogen
   // swing is not fat and must not be read as one. It only ever narrows the window.
@@ -619,7 +645,10 @@ function computeTDEE(){
 // days against the corridor now in force. A ceiling breached most days is not a warning
 // any more, so this exists to name the gap once rather than flash the same alarm daily.
 function corridorDriftNow(){
-  const end=ACTIVE_DATE, start=addDaysISO(end, -27);
+  const allClosed = closedDays();
+  const lastLog = allClosed[0]?.date || '';
+  const end = (lastLog && addDaysISO(lastLog, 3) < ACTIVE_DATE) ? lastLog : ACTIVE_DATE;
+  const start = addDaysISO(end, -27);
   const tot={}; allDays(true).forEach(d=>{ tot[d.date]=totalsOf(d.ledger); });
   // Each day is judged against the corridor that applied to IT. With the training
   // cycle on, a rest day's ceiling sits 400 kcal below a session day's, and comparing
@@ -682,7 +711,7 @@ function renderTDEE(){
     ? `your logs suggest ${td.dataTDEE.toLocaleString()} over ${td.sampleDays} days`
     : `personal estimate needs about 7 days of food and weigh-ins`);
   // Say so when weigh-ins are being excluded, or the number looks unexplained.
-  if (TREND_START) bits.push(`weigh-ins before ${TREND_START} excluded`);
+  if (TREND_START) bits.push(`weigh-ins before ${escapeHtml(TREND_START)} excluded`);
   out.className='tactical good';
   const range=`likely range ${rd.modelRange[0].toLocaleString()}–${rd.modelRange[1].toLocaleString()}`;
   const caveat=rd.warnings.length?` · ${rd.warnings.join(' · ')}`:'';
@@ -697,7 +726,12 @@ function renderGoal(){
   document.getElementById('goalCustomWrap').hidden = GOAL.mode !== 'custom';
   const offEl=document.getElementById('goalOffset');
   if (document.activeElement!==offEl) offEl.value = GOAL.offset || '';
-  if (GOAL.mode==='off'){ out.hidden = true; return; }
+  if (GOAL.mode==='off'){
+    out.hidden = true;
+    const drift = document.getElementById('driftNote');
+    if (drift) drift.hidden = true;
+    return;
+  }
   out.hidden = false;
   const td=computeTDEE();
   if (!(td.blended>0)){ out.className='tactical'; out.textContent='Complete your body profile and add a morning weight under Logs to calculate a calorie range for this goal.'; return; }
@@ -705,13 +739,13 @@ function renderGoal(){
   const c=LedgerCore.corridorFromTDEE(td.blended, off, GOAL.band||100);
   const kg=latestWeight(), perKg=GOAL_PROTEIN_PER_KG[GOAL.mode]||1.8;
   const pg = kg>0 ? ` · protein ${perKg} g/kg ≈ ${Math.round(perKg*kg)}g` : '';
-  const dayTxt = TRAIN.cycle ? ` · ${isTrainingDay(ACTIVE_DATE)?splitForDate(ACTIVE_DATE)+' day':'rest day'}` : '';
+  const dayTxt = TRAIN.cycle ? ` · ${isTrainingDay(ACTIVE_DATE)?escapeHtml(splitForDate(ACTIVE_DATE))+' day':'rest day'}` : '';
   out.className='tactical good';
   out.innerHTML = `<b>${GOAL_LABEL[GOAL.mode]}${dayTxt}</b> · daily calorie range <b>${c.floor.toLocaleString()}–${c.ceil.toLocaleString()}</b>${pg}. Based on estimated maintenance of ${td.blended.toLocaleString()} calories and updated as you log more data.`;
   // Per-meal protein plan — distributed across the meal plan by calories (spread aids MPS).
   const meals=mealPlanHours(), mt=meals.reduce((s,m)=>s+m.kcal,0);
   if (meals.length && mt>0 && P_TARGET>0)
-    out.innerHTML += `<div style="margin-top:6px;font-size:11px;color:var(--graphite)">Protein/meal (g): ${meals.map(m=>`${escapeHtml(m.name)} ${Math.round(P_TARGET*m.kcal/mt)}`).join(' · ')}</div>`;
+    out.innerHTML += `<div style="margin-top:6px;font-size:var(--fs-1);color:var(--graphite)">Protein/meal (g): ${meals.map(m=>`${escapeHtml(m.name)} ${Math.round(P_TARGET*m.kcal/mt)}`).join(' · ')}</div>`;
   // Drift sits directly under the goal control, because changing the goal is one of
   // the two answers to it.
   const drift=document.getElementById('driftNote');
@@ -725,7 +759,8 @@ function renderGoal(){
 // Trailing 28-day weight rate (kg/wk) for the brief and weekly narrative.
 function weekRatePerWeek(){
   const map=weightsMap(), end=ACTIVE_DATE, start=addDaysISO(end,-27);
-  const w=Object.keys(map).filter(d=>+map[d]>0 && d>=start && d<=end).sort().map(d=>({date:d,kg:+map[d]}));
+  const from = (TREND_START && TREND_START > start) ? TREND_START : start;
+  const w=Object.keys(map).filter(d=>+map[d]>0 && d>=from && d<=end).sort().map(d=>({date:d,kg:+map[d]}));
   const tr=w.length>=2?LedgerCore.weightTrend(w):null; return tr?tr.ratePerWeek:null;
 }
 // One-sentence weekly story: intake, adherence, weight movement, and whether that matches the goal.
@@ -734,7 +769,9 @@ function weeklyNarrative(avgK, n, okDays){
   const rateTxt = r==null ? '' : (Math.abs(r)<0.05?'weight holding steady':(r<0?`down ${Math.abs(r).toFixed(2)} kg/wk`:`up ${r.toFixed(2)} kg/wk`));
   let verdict='';
   if (GOAL.mode!=='off' && r!=null){
-    const want=goalOffset();
+    const want = (TRAIN.cycle && GOAL.mode!=='off')
+      ? (() => { const nt = TRAIN.split.filter(s=>s && s.trim().toLowerCase()!=='rest').length; return (nt*(+TRAIN.trainOffset||0) + (7-nt)*(+TRAIN.restOffset||0))/7; })()
+      : goalOffset();
     if (want>0)      verdict = r>0.03 ? ' — lean bulk on plan, keep going.' : (r<-0.03 ? ' — you want a surplus but you\'re dropping; eat a bit more.' : ' — flat; nudge intake up to grow.');
     else if (want<0) verdict = r<-0.03 ? ' — cut on plan.' : (r>0.03 ? ' — you want a deficit but you\'re gaining; tighten intake.' : ' — flat; drop intake a touch to move.');
     else             verdict = Math.abs(r)<0.05 ? ' — holding at maintenance, as intended.' : '';
@@ -751,8 +788,8 @@ function maybeShowBrief(){
     const yb=dayBounds()(days[0].date);
     const yMark = yt.kcal>yb.ceil?'over ceiling':(yt.kcal>=yb.floor?'in corridor ✓':'under floor');
     let msg='Good morning. ';
-    msg += isTrainingDay(ACTIVE_DATE) ? `${escapeHtml(splitForDate(ACTIVE_DATE))} day (${TRAIN.start}). `
-      : greetingTrainingDay(ACTIVE_DATE) ? `Training day (${TRAIN.start}). ` : `Rest day. `;
+    msg += isTrainingDay(ACTIVE_DATE) ? `${escapeHtml(splitForDate(ACTIVE_DATE))} day (${escapeHtml(TRAIN.start)}). `
+      : greetingTrainingDay(ACTIVE_DATE) ? `Training day (${escapeHtml(TRAIN.start)}). ` : `Rest day. `;
     msg += CORRIDOR_AUTO
       ? `Target <b>${FLOOR}–${CEIL}</b> (TDEE ${CORRIDOR_AUTO.tdee.toLocaleString()}). `
       : `Target <b>${FLOOR}–${CEIL}</b>. `;
@@ -802,8 +839,9 @@ function renderAverages() {
 
   const trendIcon = (val, target, isFloor) => {
     if (isFloor) {
-      return val >= target ? '<span class="avg-trend up">✓ On track</span>' : '<span class="avg-trend down">Below target</span>';
+      return Math.round(val) >= Math.round(target) ? '<span class="avg-trend up">✓ On track</span>' : '<span class="avg-trend down">Below target</span>';
     }
+    if (val < FLOOR) return '<span class="avg-trend warn">Below floor</span>';
     return val <= target ? '<span class="avg-trend up">✓ In range</span>' : '<span class="avg-trend down">Over ceiling</span>';
   };
 
@@ -842,8 +880,8 @@ function proteinFixHTML(t, remP){
 
 function renderHeatmap() {
   const grid = document.getElementById('heatmapGrid');
-  const today = new Date();
   const todayStr = dateStr();
+  const anchorStr = VIEW_DATE > todayStr ? VIEW_DATE : todayStr;
 
   // Build lookup of all days
   const dayMap = {}, ledgerMap = {};
@@ -851,19 +889,20 @@ function renderHeatmap() {
   // Overlay the live in-memory state under whichever day is on screen.
   if (ledger.length) { dayMap[VIEW_DATE] = totals(); ledgerMap[VIEW_DATE] = ledger; }
 
-  // Generate HEATMAP_WEEKS weeks ending on today's week's Sunday. Widened to 16 so the
-  // full imported history (~2.5 months of Gemini logs) is visible, not just recent weeks.
+  // Generate HEATMAP_WEEKS weeks ending on anchorStr's week's Sunday (UTC/ISO math so
+  // columns always align with M T W T F S S in every timezone).
   const HEATMAP_WEEKS = 16;
-  const dow = today.getDay(); // 0=Sun
-  const endOffset = dow === 0 ? 0 : 7 - dow; // days to next Sunday
+  const monIdx = LedgerCore.isoWeekdayMon(anchorStr); // 0=Mon..6=Sun
+  const weekSunday = addDaysISO(anchorStr, 6 - monIdx);
+  const gridStart = addDaysISO(weekSunday, -(HEATMAP_WEEKS * 7 - 1));
+  const boundsOf = dayBounds();
   const cells = [];
 
-  for (let i = (HEATMAP_WEEKS * 7 - 1) + endOffset; i >= 0 + endOffset; i--) {
-    const d = new Date(today);
-    d.setDate(d.getDate() - i + endOffset);
-    const ds = d.toISOString().slice(0, 10);
+  for (let i = 0; i < HEATMAP_WEEKS * 7; i++) {
+    const ds = addDaysISO(gridStart, i);
     const isFuture = ds > todayStr;
     const t = dayMap[ds];
+    const b = boundsOf(ds);
 
     let cls = 'heatmap-cell';
     let tip = ds;
@@ -874,9 +913,9 @@ function renderHeatmap() {
       cls += ' lv0';
       tip += ' · no data';
     } else {
-      const inC = t.kcal >= FLOOR && t.kcal <= CEIL;
-      const pOk = t.p >= P_TARGET;
-      if (t.kcal > CEIL) {
+      const inC = t.kcal >= b.floor && t.kcal <= b.ceil;
+      const pOk = t.p >= LedgerCore.resolvePTarget(P_CFG, b.floor) - 0.5;
+      if (t.kcal > b.ceil) {
         cls += ' breach';
         tip += ` · ${Math.round(t.kcal)} kcal ⚠️ breach`;
       } else if (inC && pOk) {
@@ -885,7 +924,7 @@ function renderHeatmap() {
       } else if (inC) {
         cls += ' lv3';
         tip += ` · ${Math.round(t.kcal)} kcal · P short`;
-      } else if (t.kcal >= FLOOR * 0.85) {
+      } else if (t.kcal >= b.floor * 0.85) {
         cls += ' lv2';
         tip += ` · ${Math.round(t.kcal)} kcal · close`;
       } else {
@@ -1044,7 +1083,8 @@ function renderMuscleVolume(){
   const all = allWorkouts(), cat = exerciseCatalog();
   const sessions = Object.keys(all).map(d=>all[d]);
   if (!sessions.some(s=>(s.exercises||[]).length)){ wrap.innerHTML = '<div class="empty">Log a few sessions and volume-per-muscle appears here.</div>'; return; }
-  const end = VIEW_DATE;
+  const lastW = sessions.filter(s=>(s.exercises||[]).length).map(s=>s.date).sort().pop() || '';
+  const end = (lastW && addDaysISO(lastW, 3) < VIEW_DATE) ? lastW : VIEW_DATE;
   const from = addDaysISO(end, -6);
   const range = { from, to: end };
   const vol = LedgerCore.weeklyVolumeByMuscle(sessions, cat, range);
@@ -1144,7 +1184,7 @@ function renderMuscleVolume(){
     const short = tgt>0 && sets < tgt*0.75;
     const gapNote = f.sessions>=2 ? `${f.sessions}× · gaps ${f.gaps.join('/')}d` + (backToBack?' ⚠':'') : `${f.sessions}× this week`;
     const hasDetail = exByMuscle[g] && Object.keys(exByMuscle[g]).length;
-    return `<div class="mv-row${hasDetail ? ' mv-expandable' : ''}" data-muscle="${g}">
+    return `<div class="mv-row${hasDetail ? ' mv-expandable' : ''}" data-muscle="${g}"${hasDetail ? ' role="button" tabindex="0" aria-expanded="false"' : ''}>
       <div class="mv-name">${escapeHtml(LedgerCore.MUSCLE_LABEL[g]||g)}${hasDetail ? '<span class="mv-chevron">&#x25b8;</span>' : ''}</div>
       <div class="mv-bar-wrap"><div class="mv-bar${short?' short':''}" style="width:${pct}%"></div>`
       + (tpct!=null?`<div class="mv-target" style="left:${tpct}%" title="target ${tgt}"></div>`:'') + `</div>
@@ -1154,16 +1194,14 @@ function renderMuscleVolume(){
       ${exerciseDetail(g)}
     </div>`;
   }).join('');
-  wrap.innerHTML = `<div class="mv-cap ink-dim">Working sets per muscle · last 7 days${Object.keys(targets).length?' · target marker shown':''}</div>`
+  wrap.innerHTML = `<div class="mv-cap ink-dim">Working sets per muscle · 7 days ending ${end === VIEW_DATE ? 'today' : fmtDMY(end)}${Object.keys(targets).length?' · target marker shown':''}</div>`
     + rows
     + `<div class="mv-foot ink-dim">The footnote under each muscle is its <b>progression</b> — every exercise that trains it, weighted by involvement and trust, rolled into one %/month over the last 8 weeks. It reads a muscle a single lift can't: an isolation looking flat while the compounds that hit it climb still nets out as progress. ±&nbsp;is the margin; the tier is how far the pooled trend clears it.</div>`
     + (untagged ? `<div class="mv-untagged">⚠ ${untagged%1?untagged.toFixed(1):untagged} set${untagged===1?'':'s'} on exercises with no muscle tag — they are pooled, not counted per muscle. Newly-logged lifts outside the seed list need tagging.</div>` : '');
 
-  // Wire up expand/collapse on each muscle row
+  // Wire up expand/collapse on each muscle row (mouse + keyboard)
   wrap.querySelectorAll('.mv-expandable').forEach(row => {
-    row.addEventListener('click', e => {
-      // Don't toggle if user clicked a link or interactive element inside
-      if (e.target.closest('a, button, input, select')) return;
+    const toggle = () => {
       const detail = row.querySelector('.mv-detail');
       const chevron = row.querySelector('.mv-chevron');
       if (!detail) return;
@@ -1171,6 +1209,14 @@ function renderMuscleVolume(){
       detail.hidden = !opening;
       if (chevron) chevron.textContent = opening ? '\u25be' : '\u25b8';
       row.classList.toggle('mv-open', opening);
+      row.setAttribute('aria-expanded', String(opening));
+    };
+    row.addEventListener('click', e => {
+      if (e.target.closest('a, button, input, select')) return;
+      toggle();
+    });
+    row.addEventListener('keydown', e => {
+      if (e.key === 'Enter' || e.key === ' '){ e.preventDefault(); toggle(); }
     });
   });
 }
@@ -1248,7 +1294,8 @@ function renderGoalProjection(){
   const td = computeTDEE();
   const rd = LedgerCore.tdeeReadout({
     formula: td.formulaBase||0, avgIntake: td.avgIntake, ratePerWeek: td.ratePerWeek,
-    sampleDays: td.sampleDays, intakes: td.intakes||[], nWeighIns: td.nWeighIns||0 });
+    rateSEPerWeek: td.rateSEPerWeek, sampleDays: td.sampleDays, intakes: td.intakes||[],
+    nWeighIns: td.nWeighIns||0, coverage: td.coverage });
   const tdeeConf = rd.confidence || 'low';    // tdeeConfidence returns a tier string, not an object
   const byDays = GOAL_TARGET_DATE
     ? Math.round((Date.parse(GOAL_TARGET_DATE) - Date.parse(ACTIVE_DATE))/86400000) : 0;
@@ -1262,6 +1309,7 @@ function renderGoalProjection(){
     const p = LedgerCore.projectGoal({
       current: cur, target: tgt,
       ratePerWeek: tr ? tr.perWeek : null, sePerWeek: tr ? tr.sePerWeek : null,
+      reliable: tr ? tr.reliable : false,
       tol: PROJ_TOL[k] || PROJ_TOL.default });
     // A tape projection owes nothing to the TDEE; a bodyweight one does, because the
     // only lever on it is intake.
@@ -1279,9 +1327,10 @@ function renderGoalProjection(){
       body = `<div class="proj-line">Moving <b>away</b> from it at ${Math.abs(p.ratePerWeek).toFixed(2)} ${unit}/wk.</div>`;
     } else if (p.verdict === 'unbounded'){
       cls='flat';
-      body = `<div class="proj-line">At <b>${p.ratePerWeek.toFixed(2)} ${unit}/wk</b> the midpoint is ${fmtWeeks(p.weeks)} `
-        + `(${fmtDMY(etaDate(p.weeks))}) — but the rate is not yet distinguishable from no change, `
-        + `so the honest range is <b>${fmtWeeks(p.loWeeks)} to open-ended</b>.</div>`;
+      const mid = (p.weeks != null && isFinite(p.weeks)) ? `the midpoint is ${fmtWeeks(p.weeks)} (${fmtDMY(etaDate(p.weeks))}) — but ` : '';
+      const loTxt = (p.loWeeks != null && isFinite(p.loWeeks)) ? `${fmtWeeks(p.loWeeks)} to open-ended` : 'open-ended';
+      body = `<div class="proj-line">At <b>${p.ratePerWeek.toFixed(2)} ${unit}/wk</b> ${mid}the rate is not yet distinguishable from no change, `
+        + `so the honest range is <b>${loTxt}</b>.</div>`;
     } else {
       cls = 'up';
       body = `<div class="proj-line">At <b>${p.ratePerWeek.toFixed(2)} ${unit}/wk</b>: <b>${fmtDMY(etaDate(p.weeks))}</b>`
@@ -1294,7 +1343,7 @@ function renderGoalProjection(){
     // 0.36 cm/wk of arm is not advice, and on a waist kept as a LIMIT rather than a goal
     // it reads as an instruction to gain the very thing they are watching.
     let need = '';
-    if (k === 'weight' && byDays > 0 && cur != null && p.verdict !== 'arrived'){
+    if (k === 'weight' && byDays > 0 && cur != null && p.verdict !== 'arrived' && td.blended > 0){
       const r = LedgerCore.requiredRate(cur, tgt, byDays, { unit: 'kg' });
       need = `<div class="proj-need">To land it by ${fmtDMY(GOAL_TARGET_DATE)} you need `
         + `<b>${r.ratePerWeek>0?'+':''}${r.ratePerWeek.toFixed(2)} ${unit}/wk</b>`
@@ -1308,7 +1357,7 @@ function renderGoalProjection(){
     return `<div class="proj-row ${cls}">${head}${body}${need}
       <div class="proj-foot ink-dim">${series.length} reading${series.length===1?'':'s'}`
       + (tr && tr.sePerWeek!=null ? ` · rate ±${tr.sePerWeek.toFixed(2)} ${unit}/wk` : '')
-      + (k==='weight' ? ` · maintenance ${Math.round(td.blended).toLocaleString()} kcal (${escapeHtml(tdeeConf)} confidence)` : '')
+      + (k==='weight' ? (td.blended > 0 ? ` · maintenance ${Math.round(td.blended).toLocaleString()} kcal (${escapeHtml(tdeeConf)} confidence)` : ` · maintenance not set yet`) : '')
       + ` ${confTag}</div></div>`;
   }).join('');
 
@@ -1318,7 +1367,7 @@ function renderGoalProjection(){
     const s = projSeries(k); if (s.length < 2) return null;
     const tr = LedgerCore.measureTrend(s.map(e=>({date:e.date, v:e.v})));
     const p = LedgerCore.projectGoal({ current: s[s.length-1].v, target: +GOAL_TARGETS[k],
-      ratePerWeek: tr?tr.perWeek:null, sePerWeek: tr?tr.sePerWeek:null, tol: PROJ_TOL[k]||PROJ_TOL.default });
+      ratePerWeek: tr?tr.perWeek:null, sePerWeek: tr?tr.sePerWeek:null, reliable: tr?tr.reliable:false, tol: PROJ_TOL[k]||PROJ_TOL.default });
     return p.verdict === 'ok' ? { k, weeks: p.weeks } : null;
   }).filter(Boolean).sort((a,b)=>a.weeks-b.weeks);
   let first = '';

@@ -95,12 +95,21 @@ const EATIFY_SETTINGS_HELP = {
       ['What syncs','Meals, targets, workouts, measurements, supplements, and saved usuals sync. Personal API keys do not.']
     ]
   },
+  'Review & privacy': {
+    intro:'Send feedback about Eatify and choose whether to share anonymous daily usage counts.',
+    start:'Usage counts never include meals, workouts, weights, API keys, or personal data. Leave your reply email blank if you prefer not to hear back.',
+    items:[
+      ['Feedback','Sends a short rating and note directly to Eatify so bugs and rough edges can be fixed.'],
+      ['Share anonymous usage counts','Sends one daily count per install (activated, signed in, hosted or BYOK). Turn off anytime.']
+    ]
+  },
   'Backup & reset': {
     intro:'Sync is convenient, but an exported file is the safest copy you control yourself.',
-    start:'Export a backup occasionally. Import only a backup you recognise. Clear day affects the date currently open on screen.',
+    start:'Export a backup occasionally. Import only a backup you recognise. Clear day affects the date currently open on screen. Repair / shift dates fixes accidental day skips or empty gaps.',
     items:[
       ['Export backup','Downloads your Eatify data as a file you can store somewhere safe. API keys are excluded.'],
       ['Import backup','Restores data from an Eatify backup and merges supported records into this device.'],
+      ['Repair / shift dates','Moves logged entries back by a chosen number of days or collapses empty zero-logging gaps so everything lines up.'],
       ['Clear this day','Removes entries from the date currently being viewed. Other days are left alone.']
     ]
   }
@@ -108,9 +117,9 @@ const EATIFY_SETTINGS_HELP = {
 
 function buildSettingsHelp(title){
   const info=EATIFY_SETTINGS_HELP[title];
+  if(!info)return null;
   const details=document.createElement('details'); details.className='settings-help';
   const summary=document.createElement('summary'); summary.textContent='How to set this up'; details.appendChild(summary);
-  if(!info)return details;
   const intro=document.createElement('p'); intro.textContent=info.intro; details.appendChild(intro);
   const start=document.createElement('div'); start.className='settings-help-start'; start.textContent=info.start; details.appendChild(start);
   const list=document.createElement('dl');
@@ -139,22 +148,26 @@ function startEatifyGuide(startAt){
   let at=Math.max(0,Math.min(EATIFY_GUIDE_STEPS.length-1,+startAt||0));
   return openSheet((sheet,close)=>{
     sheet.classList.add('guide-sheet');
+    sheet.setAttribute('aria-label', 'Eatify quick start guide');
     const progress=document.createElement('div'); progress.className='guide-progress';
     const kicker=document.createElement('div'); kicker.className='guide-kicker';
     const title=document.createElement('h2');
     const copy=document.createElement('div'); copy.className='guide-copy';
     const rule=document.createElement('div'); rule.className='guide-rule';
     const actions=document.createElement('div'); actions.className='footer-actions';
+    const skip=document.createElement('button'); skip.type='button'; skip.className='ghost'; skip.textContent='Close';
     const back=document.createElement('button'); back.type='button'; back.className='ghost'; back.textContent='Back';
     const next=document.createElement('button'); next.type='button';
-    actions.append(back,next); sheet.append(progress,kicker,title,copy,rule,actions);
+    actions.append(skip,back,next); sheet.append(progress,kicker,title,copy,rule,actions);
     const draw=()=>{
       const step=EATIFY_GUIDE_STEPS[at];
       progress.innerHTML=EATIFY_GUIDE_STEPS.map((_,i)=>`<span class="${i<=at?'on':''}"></span>`).join('');
       kicker.textContent=`${step.kicker} · ${at+1} of ${EATIFY_GUIDE_STEPS.length}`;
       title.textContent=step.title; copy.innerHTML=step.copy; rule.textContent=step.tip;
+      skip.textContent=at===EATIFY_GUIDE_STEPS.length-1?'Close':'Skip';
       back.hidden=at===0; next.textContent=at===EATIFY_GUIDE_STEPS.length-1?'Got it':'Next';
     };
+    skip.onclick=()=>{ setKey(EATIFY_GUIDE_KEY,'dismissed'); close(false); };
     back.onclick=()=>{if(at>0){at--;draw();}};
     next.onclick=()=>{
       if(at<EATIFY_GUIDE_STEPS.length-1){at++;draw();return;}

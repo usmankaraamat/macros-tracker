@@ -94,7 +94,8 @@ function renderMeasureForm(){
   }).join('');
   const cadence=document.getElementById('measureCadence');
   if(cadence){
-    const prior=Object.keys(measureMap()).filter(d=>d<VIEW_DATE).sort().pop();
+    const mm = measureMap();
+    const prior=Object.keys(mm).filter(d=>d<VIEW_DATE && mm[d] && Object.keys(mm[d]).length).sort().pop();
     if(!prior)cadence.textContent='Measure weekly in the same conditions. Enter 2-3 readings separated by commas; the median is stored.';
     else { const days=Math.round((Date.parse(VIEW_DATE)-Date.parse(prior))/86400000);
       cadence.textContent=days<6?`Last set was ${days} day${days===1?'':'s'} ago. Weekly is enough; extra readings today mainly add tape-placement noise.`
@@ -127,7 +128,8 @@ function renderBodyFat(){
     if (trendEl) trendEl.hidden = true;
     return;
   }
-  const kg = latestWeight();
+  const ws = typeof weightSeries === 'function' ? weightSeries() : [];
+  const kg = (ws.length ? LedgerCore.weightAt(ws, VIEW_DATE) : null) || latestWeight();
   const comp = kg > 0 ? LedgerCore.bodyComposition(kg, bf) : null;
   const stale = latest.date !== VIEW_DATE;
   el.className = 'bf-readout';
@@ -142,7 +144,8 @@ function renderBodyFat(){
     if (s.length >= 2){
       const last = s[s.length-1].date;
       const recent = s.filter(e => (Date.parse(last)-Date.parse(e.date))/86400000 <= 60);
-      const tr = LedgerCore.measureTrend(recent.length>=2 ? recent : s);
+      const fit = recent.length>=2 ? recent : s;
+      const tr = LedgerCore.measureTrend(fit);
       // Same guard as everywhere else: a body-fat slope fitted across a few days is tape
       // placement noise multiplied by thirty, not a monthly change.
       if (tr && !tr.reliable){
@@ -155,7 +158,7 @@ function renderBodyFat(){
                   : pm < 0 ? `down ${Math.abs(pm).toFixed(1)} pts/month` : `up ${pm.toFixed(1)} pts/month`;
         const cls = Math.abs(pm) < 0.2 ? 'tactical' : (pm < 0 ? 'tactical good' : 'tactical bad');
         trendEl.hidden = false; trendEl.className = cls;
-        trendEl.innerHTML = `<b>Body fat ${dir}</b> over the last ${s.length} logged set${s.length>1?'s':''} (${s[0].v.toFixed(1)}% → ${s[s.length-1].v.toFixed(1)}%).`;
+        trendEl.innerHTML = `<b>Body fat ${dir}</b> over the last ${fit.length} logged set${fit.length>1?'s':''} (${fit[0].v.toFixed(1)}% → ${fit[fit.length-1].v.toFixed(1)}%).`;
       } else trendEl.hidden = true;
     } else trendEl.hidden = true;
   }
@@ -181,11 +184,17 @@ function renderLogsDate(){
   const note = document.getElementById('logsDateNote'); if (!note) return;
   const set = id => { const el = document.getElementById(id); if (el) el.textContent = VIEW_DATE===ACTIVE_DATE ? 'today' : prettyDate(VIEW_DATE); };
   set('wDate'); set('mDate');
-  note.hidden = VIEW_DATE === ACTIVE_DATE;
-  note.innerHTML = VIEW_DATE === ACTIVE_DATE ? '' : `Logging to <b>${prettyDate(VIEW_DATE)}</b> — use the date arrows in the header to return to today.`;
+  const pastBan = document.getElementById('pastBanner');
+  note.hidden = VIEW_DATE === ACTIVE_DATE || (pastBan && !pastBan.hidden);
+  note.innerHTML = note.hidden ? '' : `Logging to <b>${prettyDate(VIEW_DATE)}</b> — use the date arrows in the header to return to today.`;
 }
 function renderLogsTab(){
   renderLogsDate();
+  const wIn = document.getElementById('wIn');
+  if (wIn){
+    const wv = weightsMap()[VIEW_DATE];
+    wIn.value = (+wv > 0) ? wv : '';
+  }
   renderSupps();          // the daily dose strip, moved here from Plan
   renderMeasureForm();
   renderBodyFat();
@@ -205,8 +214,8 @@ document.getElementById('mSaveBtn').onclick = ()=>{
   });
   if(Object.keys(samples).length)cur._samples=samples;
   const map = measureMap(), meta = measureMeta();
-  if (Object.keys(cur).length){ map[VIEW_DATE] = cur; }
-  else { delete map[VIEW_DATE]; }        // all-blank save clears the day
+  if (Object.keys(cur).length){ map[VIEW_DATE] = cur; } else { map[VIEW_DATE] = {}; }
+  // (cleared day saved as {} above so sync LWW propagates it)
   meta[VIEW_DATE] = new Date().toISOString();
   saveMeasures(map, meta); scheduleSync();
   renderBodyFat(); renderMeasureLog();
@@ -220,7 +229,7 @@ document.getElementById('mSaveBtn').onclick = ()=>{
 document.getElementById('mClearBtn').onclick = ()=>{
   document.querySelectorAll('#measureForm [data-mkey]').forEach(inp=> inp.value='');
   const map = measureMap(), meta = measureMeta();
-  if (map[VIEW_DATE]){ delete map[VIEW_DATE]; meta[VIEW_DATE] = new Date().toISOString();
+  if (map[VIEW_DATE] && Object.keys(map[VIEW_DATE]).length){ map[VIEW_DATE] = {}; meta[VIEW_DATE] = new Date().toISOString();
     saveMeasures(map, meta); scheduleSync(); renderBodyFat(); renderMeasureLog(); }
   const msg = document.getElementById('mFormMsg'); msg.hidden = false;
   msg.textContent = `Cleared measurements for ${VIEW_DATE===ACTIVE_DATE?'today':prettyDate(VIEW_DATE)}.`;

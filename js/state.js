@@ -38,8 +38,9 @@ let TRAIN = {
 };
 // Is the workout window open right now? Same PKT-shifted clock as the rest of the app, so
 // "18:00" means the same 18:00 the coach line and the ledger day already use.
+function tzOffsetMin(){ return -(new Date().getTimezoneOffset()); }
 function inWorkoutWindow(){
-  const now = new Date(Date.now() + TZ_OFFSET_MIN*60000);
+  const now = new Date(Date.now() + tzOffsetMin()*60000);
   const wd = (now.getUTCDay()+6)%7;                       // Mon-first, matching TRAIN.split
   return LedgerCore.liftWindowOpen(TRAIN, wd, now.getUTCHours()*60 + now.getUTCMinutes());
 }
@@ -62,8 +63,9 @@ function greetingTrainingDay(ds){
   return plannerSettings().settings.availableWeekdays.indexOf(WEEKDAYS[weekdayMon(ds)]) >= 0;
 }
 // Today's corridor offset: cycled by day type when enabled, else the flat goal offset.
-function effectiveOffset(){
-  if (TRAIN.cycle && GOAL.mode!=='off') return isTrainingDay(ACTIVE_DATE) ? (+TRAIN.trainOffset||0) : (+TRAIN.restOffset||0);
+function effectiveOffset(date){
+  const ds = date || VIEW_DATE || ACTIVE_DATE;
+  if (TRAIN.cycle && GOAL.mode!=='off') return isTrainingDay(ds) ? (+TRAIN.trainOffset||0) : (+TRAIN.restOffset||0);
   return goalOffset();
 }
 // Protein floor, like the caps, can be a fixed gram value or a % of the calorie
@@ -125,8 +127,9 @@ function loadTargets(){
                         cycle:!!tn.cycle, trainOffset:+tn.trainOffset||0, restOffset:+tn.restOffset||0,
                         // Absent in blobs written before auto-switch existed — default it ON
                         // rather than silently shipping the feature disabled.
-                        autoLift: tn.autoLift !== false }; } }
-            if (t.planner && typeof t.planner === 'object') PLANNER_SETTINGS = t.planner;
+                        autoLift: tn.autoLift !== false }; }
+            PLANNER_SETTINGS = (t.planner && typeof t.planner === 'object') ? t.planner : null;
+    }
     const pn = JSON.parse(localStorage.getItem('ledger_pen')||'null');
     // pn.oilK / pn.oilF may still be present from before the oil tax was dropped; ignored.
     if (pn){ INFLATE = 1 + (+pn.k||0)/100; DEDUCT = 1 - (+pn.p||0)/100; }
@@ -195,10 +198,8 @@ function hasPersonalAI(){ return hasGemini() || hasOR(); }
 function hasAI(){ return true; }
 function geminiModel(){ return getKey(LS.model) || 'gemini-3.5-flash-lite'; }
 
-// Calendar date in Pakistan Standard Time (UTC+5, no DST) so the day rolls over at
-// local midnight, not 05:00. Shift the epoch by the offset, then read the UTC date part.
-const TZ_OFFSET_MIN = 5 * 60;
-function dateStr(){ return new Date(Date.now() + TZ_OFFSET_MIN * 60000).toISOString().slice(0,10); }
+// Calendar date in the device's local timezone so the day rolls over at local midnight.
+function dateStr(){ return new Date(Date.now() + tzOffsetMin() * 60000).toISOString().slice(0,10); }
 // The LOGICAL ledger day is decoupled from the wall clock so eating that runs past
 // midnight still lands on the day it belongs to. It only advances when the user closes
 // the day — never automatically at 00:00. Defaults to today's calendar date on first run.
@@ -227,20 +228,27 @@ function load(){ ledger=[]; try{ const r=localStorage.getItem('ledger_'+VIEW_DAT
 function viewDay(ds, keepTab){
   if (!/^\d{4}-\d{2}-\d{2}$/.test(ds) || ds === VIEW_DATE) return;
   if (ds > ACTIVE_DATE) return;
+  if (typeof dismissToast === 'function') dismissToast();
   VIEW_DATE = ds;
   load(); updateDayLabel();
   if (keepTab) render();
   else showTab('today');   // editing usually happens on the Today view (also renders)
 }
 
-// Close the running day and open the next one. The new day is whichever is later:
-// the current calendar date, or the day after the one being closed (so closing early
-// in the evening still opens tomorrow, and closing at 1am opens today).
+// Close the running day and open the next one — strictly locked so ACTIVE_DATE can never
+// jump past the local wall-clock date. Closing a past open day advances at most to today.
 async function closeDay(){
   if (VIEW_DATE !== ACTIVE_DATE) return;     // only the live day can be closed (button is hidden anyway)
+  const chk = LedgerCore.canCloseDay(ACTIVE_DATE, dateStr());
+  if (!chk.allowed){
+    toast(chk.reason === 'ahead'
+      ? 'Active day is ahead of today — use Fix dates to move it back.'
+      : 'Today is locked until midnight so you cannot jump into a future date.');
+    return;
+  }
   const t = totals();
   const open = ACTIVE_DATE;
-  const nd = [dateStr(), nextDay(ACTIVE_DATE)].sort().pop();   // max of the two dates
+  const nd = chk.nextDate;
   const ok = await confirmSheet({
     title: `Close ${open}?`,
     body: `${ledger.length} ${ledger.length === 1 ? 'item' : 'items'}, ${Math.round(t.kcal)} kcal logged. ` +
@@ -259,10 +267,12 @@ async function closeDay(){
 // The end-of-day verdict: where the closed day landed, and the running streak.
 // Closing the day is the ritual moment — reward it with a reading, not silence.
 function dayDigest(date, t){
-  const kcalV = t.kcal > CEIL ? `ceiling breach +${Math.round(t.kcal-CEIL)}`
-              : t.kcal >= FLOOR ? 'landed in corridor'
-              : `${Math.round(FLOOR-t.kcal)} kcal below floor`;
-  const pShort = Math.max(0, P_TARGET - t.p);
+  const b = (typeof dayBounds === 'function') ? dayBounds()(date) : { floor: FLOOR, ceil: CEIL };
+  const fl = b.floor, cl = b.ceil, pt = LedgerCore.resolvePTarget(P_CFG, fl);
+  const kcalV = t.kcal > cl ? `ceiling breach +${Math.round(t.kcal-cl)}`
+              : t.kcal >= fl ? 'landed in corridor'
+              : `${Math.round(fl-t.kcal)} kcal below floor`;
+  const pShort = Math.max(0, pt - t.p);
   const pV = pShort <= 0.5 ? `protein ${t.p.toFixed(0)}g ✓` : `protein ${t.p.toFixed(0)}g — ${pShort.toFixed(0)}g short`;
   // Streak of ok days ending at the closed day (allDays already has it saved).
   const byDate = {}; allDays(true).forEach(d=>{ byDate[d.date] = totalsOf(d.ledger); });
@@ -271,7 +281,7 @@ function dayDigest(date, t){
   for (let d = date; byDate[d]; d = prevDayStr(d)){
     if (dayOk(byDate[d], d)) streak++; else break;
   }
-  const ok = t.kcal >= FLOOR && t.kcal <= CEIL && pShort <= 0.5;
+  const ok = t.kcal >= fl && t.kcal <= cl && pShort <= 0.5;
   return { date, ok, kcal: Math.round(t.kcal), kcalV, pV, streak };
 }
 function prevDayStr(ds){ const [y,m,d]=ds.split('-').map(Number); const dt=new Date(Date.UTC(y,m-1,d)); dt.setUTCDate(dt.getUTCDate()-1); return dt.toISOString().slice(0,10); }
@@ -289,26 +299,55 @@ document.getElementById('digestClose').onclick = ()=>{ document.getElementById('
 // Shows the day on screen. When the live day trails the wall clock it is still
 // "open" from an earlier calendar date — flagged, so the state isn't a surprise.
 // Viewing a PAST day raises a banner so edits don't silently land in history.
-const DAY_FMT = { weekday:'short', day:'2-digit', month:'short' };
+const DAY_FMT = { weekday:'short', day:'2-digit', month:'short', timeZone:'UTC' };
 function prettyDate(iso){
   try {
     return new Date(iso + 'T12:00:00Z').toLocaleDateString(undefined, DAY_FMT);
   } catch(e){ return iso; }
 }
 function updateDayLabel(){
+  const wall = dateStr();
   const el = document.getElementById('dayLabel');
   const past = VIEW_DATE !== ACTIVE_DATE;
-  const openEarly = !past && ACTIVE_DATE < dateStr();
-  el.textContent = (VIEW_DATE === dateStr() ? 'Today' : prettyDate(VIEW_DATE)) + (openEarly ? ' · open' : '');
-  el.classList.toggle('day-open', openEarly);
-  el.title = VIEW_DATE;
+  const ahead = ACTIVE_DATE > wall;
+  const openEarly = !past && ACTIVE_DATE < wall;
+  const chk = LedgerCore.canCloseDay(ACTIVE_DATE, wall);
+  el.textContent = (VIEW_DATE === wall ? 'Today' : prettyDate(VIEW_DATE)) + (openEarly ? ' · open' : ahead && !past ? ' · ahead' : '');
+  el.classList.toggle('day-open', openEarly || (ahead && !past));
+  el.title = VIEW_DATE + ' — tap to jump to a date';
 
   // You can always step back; stepping forward stops at the live day.
   document.getElementById('dayNext').disabled = VIEW_DATE >= ACTIVE_DATE;
+  const jump = document.getElementById('dayJump');
+  if (jump){ jump.max = ACTIVE_DATE; jump.value = VIEW_DATE; }
 
   const ban = document.getElementById('pastBanner');
   ban.hidden = !past;
   if (past) document.getElementById('pastBannerDate').textContent = prettyDate(VIEW_DATE);
-  // Only the live day can be closed; backup and reset still apply to a past day.
-  document.getElementById('closeDayBtn').hidden = past;
+
+  const ab = document.getElementById('aheadBanner');
+  if (ab){
+    ab.hidden = !ahead;
+    const at = document.getElementById('aheadBannerText');
+    if (at && ahead) at.textContent = `Active day (${prettyDate(ACTIVE_DATE)}) is ahead of today (${prettyDate(wall)}).`;
+  }
+
+  // Only the live day can be closed, and never past today's wall-clock date.
+  const todayOnly = document.getElementById('todayOnly');
+  if (todayOnly) todayOnly.hidden = past;
+  const btn = document.getElementById('closeDayBtn');
+  if (btn){
+    btn.hidden = past;
+    btn.disabled = !chk.allowed;
+    btn.textContent = chk.allowed
+      ? `Close ${prettyDate(ACTIVE_DATE)} and start ${chk.nextDate === wall ? 'Today' : prettyDate(chk.nextDate)}`
+      : chk.reason === 'ahead' ? 'Close day (locked — ahead of today)' : 'Close day (unlocks at midnight)';
+  }
+  const hint = document.getElementById('closeDayHint');
+  if (hint){
+    hint.hidden = past || chk.allowed;
+    hint.textContent = chk.reason === 'ahead'
+      ? 'Use “Fix dates” above or Settings → Backup & reset → Repair / shift dates to move entries back.'
+      : 'Locked while on today so you cannot accidentally jump into a future date.';
+  }
 }

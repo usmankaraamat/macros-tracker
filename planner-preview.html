@@ -102,7 +102,7 @@
   ['today', 'p1', 'p2', 'p3', 'days', 'feel', 'restMode', 'minutes'].forEach(function (id) { $(id).addEventListener('change', run); });
 
   function pct(x) { return x == null ? '-' : Math.round(x * 100) + '%'; }
-  function kcalOn(date) { var d = data.days && data.days[date]; return Array.isArray(d) ? d.reduce(function (s, e) { return s + (+e.k || 0); }, 0) : 0; }
+  function kcalOn(date) { var d = data.days && data.days[date]; return Array.isArray(d) ? d.reduce(function (s, e) { return s + (+e.kcal || +e.k || 0); }, 0) : 0; }
 
   function run() {
     if (!data) return;

@@ -14,8 +14,10 @@ function supaAnonKey(){ return getKey(LS.supaKey) || SUPA_DEFAULT_KEY; }
 function syncConfigured(){ return !!(supaUrl() && supaAnonKey() && hostedAccountConfigured()); }
 function setSyncDot(state, tip){
   const el = document.getElementById('syncDot');
+  const label = tip || {off:'Sync off — configure in Settings', ok:'Synced', pending:'Syncing…', err:'Sync error'}[state];
   el.className = 'sync-dot ' + state;
-  el.title = tip || {off:'Sync off — configure in Settings', ok:'Synced', pending:'Syncing…', err:'Sync error'}[state];
+  el.title = label;
+  el.setAttribute('aria-label', label);
 }
 function syncMeta(){ try{ return JSON.parse(localStorage.getItem(SYNC_META_KEY)||'{}'); }catch(e){ return {}; } }
 function stampSyncMeta(date){
@@ -136,6 +138,7 @@ async function syncNow(){
       } catch(e){}
     }
     migrateLocalData(); initFoods(); load(); updateDayLabel(); render();
+    durableMirrorSoon();
     const state = { v:1, days: merged.days, meta: merged.meta,
       targets: {floor:FLOOR_M, ceil:CEIL_M, pCfg:P_CFG, cCap:C_CAP, fCap:F_CAP, maint:MAINT, profile:PROFILE, trendStart:TREND_START, goalTargets:GOAL_TARGETS, goalTargetDate:GOAL_TARGET_DATE, goal:GOAL, mealPlan:MEAL_PLAN, train:TRAIN, planner:PLANNER_SETTINGS, ternDefaults:TERN_DEFAULTS},
       pen: {k:Math.round((INFLATE-1)*100), p:Math.round((1-DEDUCT)*100)},
@@ -175,6 +178,6 @@ function scheduleSync(){
   syncTimer = setTimeout(syncNow, 3000);       // debounce bursts of edits into one cycle
 }
 document.addEventListener('visibilitychange', ()=>{
-  if (!document.hidden) { syncNow(); return; }           // tab back in focus → pick up other devices' edits
+  if (!document.hidden) { updateDayLabel(); syncNow(); return; }           // tab back in focus → pick up midnight unlock & other devices' edits
   if (syncTimer) { clearTimeout(syncTimer); syncTimer = null; syncNow(); }  // leaving with edits pending → flush now
 });

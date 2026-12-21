@@ -202,18 +202,25 @@
         if (skip.indexOf(e.source) >= 0) return;
         if (!(+e.grams > 0)) return;                 // nothing to repeat at zero grams
         const dish = (e.partOf || '').trim();
-        if (dish) (dishes[dish] = dishes[dish] || []).push(e);
-        else {
+        if (dish) {
+          const dk = (e.dishId ? e.dishId + '|' : '') + dish.toLowerCase();
+          (dishes[dk] = dishes[dk] || { name: dish, items: [] }).items.push(e);
+        } else {
           const k = 'f:' + e.name;
           count[k] = (count[k] || 0) + 1;
           if (!last[k]) last[k] = { kind: 'food', name: e.name, items: [e] };
         }
       });
-      // A dish counts once per day however many ingredients it was split into.
-      Object.keys(dishes).forEach(dish => {
-        const k = 'd:' + dish;
-        count[k] = (count[k] || 0) + 1;
-        if (!last[k]) last[k] = { kind: 'dish', name: dish, items: dishes[dish] };
+      // Each dish serving counts once per day (same-day repeats with different dishIds stay separate).
+      const countedDishes = {};
+      Object.keys(dishes).forEach(dk => {
+        const grp = dishes[dk];
+        const k = 'd:' + grp.name;
+        if (!countedDishes[k]) {
+          countedDishes[k] = true;
+          count[k] = (count[k] || 0) + 1;
+        }
+        if (!last[k]) last[k] = { kind: 'dish', name: grp.name, items: grp.items };
       });
     });
     return Object.keys(count)
@@ -378,15 +385,17 @@
     geo.track = gaugeArc(geo, 0, max);
     geo.zone = gaugeArc(geo, floor, ceil);
     geo.progress = gaugeArc(geo, 0, intake);
-    // The floor and ceiling ticks cross the band; their numbers sit just outside it. When the
-    // two labels would collide (a narrow corridor) the floor's runs left and the ceiling's right.
+    // The floor and ceiling ticks cross the band; when they would collide (a narrow corridor)
+    // move the floor label inside the dial so it clears the arc/band, and run the ceiling label right.
     const tick = v => { const f = gaugeFrac(geo, v), a = gaugePoint(geo, f, r - 15), b = gaugePoint(geo, f, r + 15); return { x1: a[0], y1: a[1], x2: b[0], y2: b[1] }; };
     const lab = v => { const p = gaugePoint(geo, gaugeFrac(geo, v), r + 24); return { x: p[0], y: p[1] + 4, anchor: p[0] < cx - 12 ? 'end' : p[0] > cx + 12 ? 'start' : 'middle' }; };
     geo.ticks = { floor: tick(floor), ceil: tick(ceil) };
     geo.labels = { floor: lab(floor), ceil: lab(ceil) };
     if (Math.hypot(geo.labels.floor.x - geo.labels.ceil.x, geo.labels.floor.y - geo.labels.ceil.y) < 56) {
-      geo.labels.floor.anchor = 'end'; geo.labels.ceil.anchor = 'start';
-      geo.labels.floor.x -= 4; geo.labels.ceil.x += 4;
+      const fp = gaugePoint(geo, geo.fFloor, r - 24);
+      geo.labels.floor = { x: fp[0], y: fp[1] + 4, anchor: 'end' };
+      geo.labels.ceil.anchor = 'start';
+      geo.labels.ceil.x += 4;
     }
     return geo;
   }
@@ -574,7 +583,7 @@
     // Forcing breast-meat-only onto "chicken thigh" or "fried chicken" would trade one
     // wrong number for a worse one, so those keep the normal ranked search.
     when: /\bchicken\b/,
-    not: /\b(thighs?|drumsticks?|wings?|legs?|livers?|hearts?|gizzards?|skin|whole|ground|minced?|nuggets?|patty|patties|sausages?|salami|bacon|broth|stock|soup|fried|breaded)\b/,
+    not: /\b(raw|uncooked|thighs?|drumsticks?|wings?|legs?|livers?|hearts?|gizzards?|skin|whole|ground|minced?|nuggets?|patty|patties|sausages?|salami|bacon|broth|stock|soup|fried|breaded)\b/,
     // ("grilled" / "roasted" / "tandoori" chicken is still chicken breast in practice and the
     // cooked entry is the right answer for it — only coatings, organs and other cuts are out.)
     query: 'Chicken, broilers or fryers, breast, meat only, cooked, stewed',
@@ -963,7 +972,7 @@
     }
     const formulaN = formula > 0 ? formula : (dataTDEE || 0);
     const blended = dataTDEE != null ? Math.round(w * dataTDEE + (1 - w) * formulaN) : Math.round(formulaN);
-    return { formula: Math.round(formulaN), dataTDEE: dataTDEE != null ? Math.round(dataTDEE) : null, blended, w,
+    return { formula: Math.round(formulaN), hasFormula: formula > 0, dataTDEE: dataTDEE != null ? Math.round(dataTDEE) : null, blended, w,
              energySE:o.rateSEPerWeek==null?null:Math.round(Math.abs(+o.rateSEPerWeek)*KCAL_PER_KG_FAT/7),
              coverage:o.coverage==null?null:+o.coverage };
   }
@@ -1203,23 +1212,28 @@
     if (Math.abs(delta) <= tol) return Object.assign(base, { verdict: 'arrived', delta: delta });
     const rate = o.ratePerWeek;
     if (rate == null || !isFinite(rate)) return Object.assign(base, { delta: delta });
+    if (o.reliable === false) return Object.assign(base, { delta: delta, ratePerWeek: rate, verdict: 'thin' });
     const se = o.sePerWeek != null && isFinite(o.sePerWeek) ? Math.abs(o.sePerWeek) : null;
 
     // Moving away from the target is not a slow arrival, it is the wrong direction, and
     // saying "in 300 weeks" would dress that up as progress.
+    if (Math.abs(rate) < 1e-6)
+      return Object.assign(base, { delta: delta, ratePerWeek: rate, verdict: 'unbounded', unbounded: true });
     const towards = delta > 0 ? rate > 0 : rate < 0;
-    const weeks = rate !== 0 ? delta / rate : null;
+    const rawWeeks = delta / rate;
     if (!towards)
       return Object.assign(base, { delta: delta, ratePerWeek: rate, verdict: 'wrong-way' });
+    const weeks = rawWeeks > PROJ_MAX_WEEKS ? null : rawWeeks;
 
     // The interval on time is the gap divided by each end of the interval on rate. The
     // slow end is what can run away: if rate − z·se reaches zero or flips sign, arrival
     // is unbounded and no upper date exists.
-    let lo = null, hi = null, unbounded = false;
+    let lo = null, hi = null, unbounded = rawWeeks > PROJ_MAX_WEEKS;
     if (se != null && se > 0) {
       const fast = rate + (delta > 0 ? PROJ_Z * se : -PROJ_Z * se);
       const slow = rate - (delta > 0 ? PROJ_Z * se : -PROJ_Z * se);
-      lo = delta / fast;
+      const rawLo = delta / fast;
+      lo = rawLo > PROJ_MAX_WEEKS ? null : rawLo;
       if ((delta > 0 && slow > 0) || (delta < 0 && slow < 0)) {
         hi = delta / slow;
         if (hi > PROJ_MAX_WEEKS) { hi = null; unbounded = true; }
@@ -1727,7 +1741,7 @@
   // ('volume') where e1RM would be invented and capacity is tracked instead.
   function classifyExercise(sessions) {
     const reps = [];
-    (sessions || []).forEach(s => (s.sets || []).forEach(t => { if (+t.reps > 0) reps.push(+t.reps); }));
+    (sessions || []).forEach(s => (s.sets || []).forEach(t => { if (t && !t.warmup && +t.reps > 0) reps.push(+t.reps); }));
     const m = median(reps);
     return m != null && m > LIFT_REP_CAP ? 'volume' : 'strength';
   }
@@ -1962,7 +1976,7 @@
     const votes = (trends || []).filter(t =>
       t && t.cls === 'strength' && t.verdict !== 'thin' && t.pctPerMonth != null);
     const kgWk = wTrend && wTrend.ratePerWeek != null ? wTrend.ratePerWeek : null;
-    const waistWk = waistTrend && waistTrend.perWeek != null ? waistTrend.perWeek : null;
+    const waistWk = waistTrend && waistTrend.reliable !== false && waistTrend.perWeek != null ? waistTrend.perWeek : null;
     const base = { status: 'thin', n: votes.length, kgPerWeek: kgWk, strengthPctPerMonth: null,
                    progressing: 0, stalled: 0, regressing: 0,
                    waistCmPerWeek: waistWk, leanVerdict: null };
@@ -2082,16 +2096,33 @@
     if (!name) return { name: '', sets: [], rir: rir, bw: bw, error: 'no exercise name' };
     const rest = s.slice(cut);
     // Does the line state a weight anywhere? That decides how a bare "3x12" is read.
-    const hasUnit = /\d\s*(kgs?|kilos?|lbs?|pounds?)\b/i.test(rest) || /@\s*\d/.test(rest);
+    const hasUnit = /\d\s*(?:kgs?|kilos?|lbs?|pounds?)(?=\b|[x×*\d\s]|$)/i.test(rest) || /@\s*\d/.test(rest);
 
     const sets = [];
     let ctxW = null, ctxR = null, bad = 0, loadFirst = false;
     rest.split(/[,;]|\band\b|&/i).map(c => c.trim()).filter(Boolean).forEach(chunk => {
       let c = chunk.replace(/^sets?\s*#?\s*\d+\s*[:.\-]?\s*/i, '');   // "set 1" is a label, not a count
-      let w = null, r = null, count = 1;
-      c = c.replace(/(\d+(?:\.\d+)?)\s*(?:kgs?|kilos?)\b/i, (m, d) => { w = +d; return ' '; });
-      c = c.replace(/(\d+(?:\.\d+)?)\s*(?:lbs?|pounds?)\b/i, (m, d) => { if (w == null) w = +d * LB_TO_KG; return ' '; });
-      c = c.replace(/@\s*(\d+(?:\.\d+)?)/, (m, d) => { if (w == null) w = +d; return ' '; });
+      let w = null, r = null, count = 1, joinedWeightX = false;
+      const isJoinedWeightX = tail => /^(?:[x×*]\d+(?:\.\d+)?[x×*]\d+|\s+[x×*]\s+\d+(?:\.\d+)?\s+[x×*]\s+\d+)(?=\b|$)/i.test(tail);
+      c = c.replace(/(\d+(?:\.\d+)?)\s*(?:kgs?|kilos?)(?=\b|[x×*\d\s]|$)/i, (m, d, off, str) => {
+        w = +d;
+        if (isJoinedWeightX(str.slice(off + m.length))) joinedWeightX = true;
+        return ' ';
+      });
+      c = c.replace(/(\d+(?:\.\d+)?)\s*(?:lbs?|pounds?)(?=\b|[x×*\d\s]|$)/i, (m, d, off, str) => {
+        if (w == null) {
+          w = +d * LB_TO_KG;
+          if (isJoinedWeightX(str.slice(off + m.length))) joinedWeightX = true;
+        }
+        return ' ';
+      });
+      c = c.replace(/@\s*(\d+(?:\.\d+)?)/, (m, d, off, str) => {
+        if (w == null) {
+          w = +d;
+          if (isJoinedWeightX(str.slice(off + m.length))) joinedWeightX = true;
+        }
+        return ' ';
+      });
       c = c.replace(/(\d+(?:\.\d+)?)\s*reps?\b/i, (m, d) => { r = +d; return ' '; });
       c = c.replace(/(\d+)\s*sets?\b/i, (m, d) => { count = +d; return ' '; });
       // Keep x-joined runs together: "10 3x6" is a 10kg load and a 3×6 structure, which a
@@ -2104,8 +2135,9 @@
         const g = multi[0];
         if (bw && g[0] === 0) { w = 0; r = g[1]; if (g.length >= 3) count = g[2]; }      // bwx12, bwx12x3
         else if (g.length >= 3) { if (w == null) w = g[0]; r = g[1]; count = g[2]; }        // 22.5x10x3
-        else if (w != null || hasUnit || singles.length) {                             // weight known ⇒ sets × reps
-          count = g[0]; r = g[1];
+        else if (w != null || hasUnit || singles.length) {                             // weight known ⇒ sets × reps (except 60kgx8x3 ⇒ reps × sets)
+          if (joinedWeightX && g.length === 2) { r = g[0]; count = g[1]; }
+          else { count = g[0]; r = g[1]; }
           if (w == null && singles.length) w = singles[0];
         }
         // No weight anywhere on the line, so A×B is ambiguous. A small first number is a
@@ -2472,7 +2504,7 @@
     const o = opts || {};
     const work = (sets || []).filter(s => s && !s.warmup && +s.reps > 0);
     if (work.length < 2) return { applicable: false, reason: 'need two or more working sets' };
-    const loadOf = s => s.bw ? 'bw' : (+s.kg || 0);
+    const loadOf = s => s.bw ? 'bw+' + (+s.kg || +s.added || 0) : (+s.kg || 0);
     const load0 = loadOf(work[0]);
     if (!work.every(s => loadOf(s) === load0))
       return { applicable: false, reason: 'sets are at mixed loads' };
@@ -2516,7 +2548,8 @@
     const rows = (history || []).map(h => {
       let top = +h.topKg;
       if (!(top > 0) && h.sets) top = (h.sets || []).reduce((m, s) => {
-        const load = s.bw ? (+o.bodyweightKg || 0) + (+s.kg || 0) : (+s.kg || 0);
+        const bw = h.bodyweightKg != null ? +h.bodyweightKg : (+o.bodyweightKg || 0);
+        const load = s.bw ? bw + (+s.kg || 0) : (+s.kg || 0);
         return !s.warmup && +s.reps > 0 && load > m ? load : m;
       }, 0);
       return { date: h.date, top: top };
@@ -2595,7 +2628,7 @@
     const cal = calibrateTDEE(formula, avgIntake, rate == null ? null : rate, +o.sampleDays || 0,
       {coverage:o.coverage, rateSEPerWeek:o.rateSEPerWeek, nWeighIns:o.nWeighIns});
     const regression = cal.dataTDEE;                 // weight-trend implied
-    const predictive = cal.formula;                  // Mifflin × activity implied
+    const predictive = cal.hasFormula ? cal.formula : 0;   // Mifflin × activity implied (0 if no profile)
     const confidence = tdeeConfidence({ nIntakeDays: stats.n, nWeighIns: +o.nWeighIns || 0,
       coverage:o.coverage, spanDays:+o.sampleDays||0, energySE:cal.energySE });
     const gapKcal = (regression != null && predictive > 0) ? Math.abs(regression - predictive) : null;
@@ -2828,8 +2861,8 @@
       Object.keys((local && local.days) || {}).concat(Object.keys((remote && remote.days) || {})));
     dates.forEach(d => {
       let win = stamp(remote, d) > stamp(local, d) ? remote : local;
-      if (!(win.days && win.days[d])) win = win === remote ? local : remote;  // stale stamp without data
-      if (win.days && win.days[d]) { days[d] = win.days[d]; meta[d] = stamp(win, d); }
+      if (!(win.days && win.days[d] !== undefined)) win = win === remote ? local : remote;  // stale stamp without data
+      if (win.days && win.days[d] !== undefined) { days[d] = win.days[d]; meta[d] = stamp(win, d); }
     });
     return { days, meta };
   }
@@ -2888,10 +2921,11 @@
         if (Math.abs(denom) < 1e-9) return;             // edge is level in protein
         const t = (pNeed - P[i]) / denom;
         if (t < -1e-9 || t > 1 + 1e-9) return;          // crossing lies outside the edge
-        pts.push([
+        const pt = [
           V[i][0] + t * (V[j][0] - V[i][0]),
           V[i][1] + t * (V[j][1] - V[i][1])
-        ]);
+        ];
+        if (!pts.some(q => Math.hypot(q[0] - pt[0], q[1] - pt[1]) < 1e-6)) pts.push(pt);
       });
       return pts.slice(0, 2);
     },
@@ -2911,7 +2945,307 @@
     }
   };
 
+  // ---- Future-date lock & sync-safe date shifting / gap collapsing ----------
+  function addDaysISO(iso, delta) { return dayIso(isoDay(iso) + delta); }
+  function daysBetween(a, b) { return isoDay(b) - isoDay(a); }
+  function shiftIsoDate(str, deltaDays) {
+    if (typeof str !== 'string' || !/^\d{4}-\d{2}-\d{2}/.test(str)) return str;
+    return addDaysISO(str.slice(0, 10), -deltaDays) + str.slice(10);
+  }
+  function canCloseDay(activeDate, wallDate) {
+    if (!activeDate || !wallDate || !/^\d{4}-\d{2}-\d{2}$/.test(activeDate) || !/^\d{4}-\d{2}-\d{2}$/.test(wallDate))
+      return { allowed: false, nextDate: null, reason: 'invalid' };
+    if (activeDate > wallDate) return { allowed: false, nextDate: null, reason: 'ahead' };
+    if (activeDate === wallDate) return { allowed: false, nextDate: null, reason: 'today' };
+    const next = addDaysISO(activeDate, 1);
+    return { allowed: true, nextDate: wallDate > next ? wallDate : next, reason: 'ok' };
+  }
+  function dayRecordCounts(snapshot, d) {
+    const s = snapshot || {};
+    const food = Array.isArray(s.days && s.days[d]) ? s.days[d].length : 0;
+    const workout = (s.workouts && s.workouts[d] && Array.isArray(s.workouts[d].exercises)) ? s.workouts[d].exercises.length : 0;
+    const weight = (s.weights && +(s.weights[d]) > 0) ? 1 : 0;
+    const measures = (s.measures && s.measures[d] && typeof s.measures[d] === 'object') ? Object.keys(s.measures[d]).length : 0;
+    const supps = Array.isArray(s.suppLog && s.suppLog[d]) ? s.suppLog[d].length : 0;
+    return { food, workout, weight, measures, supps, total: food + workout + weight + measures + supps };
+  }
+  function dayHasUserData(snapshot, d) {
+    return dayRecordCounts(snapshot, d).total > 0;
+  }
+  function allSnapshotDates(snapshot) {
+    const s = snapshot || {}, set = {};
+    ['days', 'workouts', 'weights', 'measures', 'suppLog', 'nudges'].forEach(k => {
+      Object.keys(s[k] || {}).forEach(d => { if (/^\d{4}-\d{2}-\d{2}$/.test(d)) set[d] = true; });
+    });
+    return Object.keys(set).sort();
+  }
+  function detectDateShift(snapshot, activeDate, wallDate) {
+    const s = snapshot || {};
+    const loggedDates = allSnapshotDates(s).filter(d => dayHasUserData(s, d));
+    const maxLogged = loggedDates.length ? loggedDates[loggedDates.length - 1] : null;
+    const endDate = [activeDate, maxLogged].filter(Boolean).sort().pop() || wallDate;
+    const aheadDays = (activeDate && wallDate && activeDate > wallDate) ? daysBetween(wallDate, activeDate) : 0;
+    // Walk backward up to 30 days from endDate to locate empty gaps preceding trailing logged days.
+    let nearestGap = null, earliestGapStart = null, emptyDaysInWindow = 0;
+    let seenLogged = false;
+    for (let i = 0; i <= 30; i++) {
+      const d = addDaysISO(endDate, -i);
+      const has = dayHasUserData(s, d);
+      if (has) { seenLogged = true; continue; }
+      if (!seenLogged) continue;
+      // Found an empty day before a logged day.
+      if (!nearestGap) {
+        let gapStart = d;
+        while (i + 1 <= 30 && !dayHasUserData(s, addDaysISO(endDate, -(i + 1)))) {
+          i++;
+          gapStart = addDaysISO(endDate, -i);
+        }
+        nearestGap = { gapStart, gapEnd: d, gapDays: daysBetween(gapStart, d) + 1 };
+        earliestGapStart = gapStart;
+        if (i <= 14) emptyDaysInWindow += nearestGap.gapDays;
+      } else if (i <= 14) {
+        earliestGapStart = d;
+        emptyDaysInWindow++;
+      }
+    }
+    const suggestedShift = aheadDays || (nearestGap ? nearestGap.gapDays : 1);
+    const suggestedFrom = nearestGap
+      ? addDaysISO(nearestGap.gapEnd, 1)
+      : addDaysISO(endDate, -Math.max(1, aheadDays));
+    return { aheadDays, activeDate, wallDate, maxLogged, endDate, nearestGap, earliestGapStart, emptyDaysInWindow, suggestedShift, suggestedFrom };
+  }
+  function finalizeShiftPlan(snapshot, opts, movesRaw, mode, activeAfter) {
+    const s = snapshot || {};
+    const moves = movesRaw.filter(m => m.from !== m.to);
+    const sourceSet = new Set(moves.map(m => m.from));
+    const destSet = new Set(moves.map(m => m.to));
+    let hasCollisions = false, totalRecords = 0;
+    const enriched = moves.map(m => {
+      const counts = dayRecordCounts(s, m.from);
+      const collision = !sourceSet.has(m.to) && dayHasUserData(s, m.to);
+      if (collision) hasCollisions = true;
+      totalRecords += counts.total;
+      return { from: m.from, to: m.to, counts, collision };
+    });
+    const vacated = moves.map(m => m.from).filter(d => !destSet.has(d));
+    return {
+      mode, fromDate: opts.fromDate, toDate: opts.toDate, shiftDays: opts.shiftDays || 0,
+      moves: enriched, vacated, activeBefore: opts.activeDate, activeAfter,
+      hasCollisions, totalRecords
+    };
+  }
+  function buildShiftPlan(snapshot, opts) {
+    const o = opts || {};
+    const fromDate = o.fromDate, toDate = o.toDate;
+    const shiftDays = Math.floor(+o.shiftDays || 0);
+    if (!fromDate || !toDate || fromDate > toDate || shiftDays < 1) {
+      return { mode: 'shift', fromDate, toDate, shiftDays, moves: [], vacated: [], activeBefore: o.activeDate, activeAfter: o.activeDate, hasCollisions: false, totalRecords: 0 };
+    }
+    const movesRaw = [];
+    for (let d = fromDate; d <= toDate; d = addDaysISO(d, 1)) {
+      if (dayHasUserData(snapshot, d) || (snapshot && snapshot.nudges && snapshot.nudges[d])) {
+        movesRaw.push({ from: d, to: addDaysISO(d, -shiftDays) });
+      }
+    }
+    let activeAfter = o.activeDate;
+    if (o.activeDate && o.activeDate >= fromDate && o.activeDate <= toDate) {
+      activeAfter = addDaysISO(o.activeDate, -shiftDays);
+    } else if (o.wallDate && o.activeDate && o.activeDate > o.wallDate) {
+      activeAfter = addDaysISO(o.activeDate, -Math.min(shiftDays, daysBetween(o.wallDate, o.activeDate)));
+    }
+    return finalizeShiftPlan(snapshot, Object.assign({}, o, { shiftDays }), movesRaw, 'shift', activeAfter);
+  }
+  function buildCompactPlan(snapshot, opts) {
+    const o = opts || {};
+    const fromDate = o.fromDate, toDate = o.toDate;
+    const targetEndDate = o.targetEndDate || o.wallDate || toDate;
+    if (!fromDate || !toDate || fromDate > toDate) {
+      return { mode: 'compact', fromDate, toDate, shiftDays: 0, moves: [], vacated: [], activeBefore: o.activeDate, activeAfter: o.activeDate, hasCollisions: false, totalRecords: 0 };
+    }
+    const logged = [];
+    let hasEmpty = false;
+    for (let d = fromDate; d <= toDate; d = addDaysISO(d, 1)) {
+      if (dayHasUserData(snapshot, d)) logged.push(d);
+      else hasEmpty = true;
+    }
+    if (!logged.length || !hasEmpty) {
+      const aa = (o.activeDate && targetEndDate && o.activeDate > targetEndDate) ? targetEndDate : o.activeDate;
+      return { mode: 'compact', fromDate, toDate, shiftDays: 0, moves: [], vacated: [], activeBefore: o.activeDate, activeAfter: aa, hasCollisions: false, totalRecords: 0 };
+    }
+    // Pack logged days backward right-to-left ending no later than min(targetEndDate, last logged).
+    // Never moves a day forward (to <= from for every day).
+    const maxLast = logged[logged.length - 1];
+    let cursor = targetEndDate && targetEndDate < maxLast ? targetEndDate : maxLast;
+    const movesRaw = [];
+    const map = {};
+    for (let i = logged.length - 1; i >= 0; i--) {
+      const from = logged[i];
+      const to = cursor < from ? cursor : from;
+      map[from] = to;
+      movesRaw.unshift({ from, to });
+      cursor = addDaysISO(to, -1);
+    }
+    let activeAfter = o.activeDate;
+    if (o.activeDate && targetEndDate && o.activeDate > targetEndDate) activeAfter = targetEndDate;
+    else if (o.activeDate && map[o.activeDate]) activeAfter = map[o.activeDate];
+    return finalizeShiftPlan(snapshot, o, movesRaw, 'compact', activeAfter);
+  }
+  function applyDateShift(snapshot, plan, nowIso) {
+    const clone = x => JSON.parse(JSON.stringify(x || {}));
+    const now = nowIso || new Date().toISOString();
+    const out = {
+      days: clone(snapshot.days),
+      meta: clone(snapshot.meta),
+      tombstones: clone(snapshot.tombstones),
+      clears: clone(snapshot.clears),
+      workouts: clone(snapshot.workouts),
+      wkMeta: clone(snapshot.wkMeta),
+      weights: clone(snapshot.weights),
+      wMeta: clone(snapshot.wMeta),
+      measures: clone(snapshot.measures),
+      mMeta: clone(snapshot.mMeta),
+      suppLog: clone(snapshot.suppLog),
+      sMeta: clone(snapshot.sMeta),
+      nudges: clone(snapshot.nudges),
+      nMeta: clone(snapshot.nMeta),
+      activeDate: (plan && plan.activeAfter) || snapshot.activeDate
+    };
+    if (!plan || !Array.isArray(plan.moves) || !plan.moves.length) return out;
+    const sourceSet = new Set(plan.moves.map(m => m.from));
+    const destSet = new Set(plan.moves.map(m => m.to));
+    const orig = {
+      days: clone(snapshot.days),
+      workouts: clone(snapshot.workouts),
+      weights: clone(snapshot.weights),
+      measures: clone(snapshot.measures),
+      suppLog: clone(snapshot.suppLog),
+      nudges: clone(snapshot.nudges)
+    };
+    // Vacated dates: clear with tombstones/sentinels so sync propagates the removal cleanly.
+    sourceSet.forEach(from => {
+      if (destSet.has(from)) return;
+      if (Array.isArray(orig.days[from]) && orig.days[from].length) {
+        const tl = (out.tombstones[from] || []).slice();
+        orig.days[from].forEach(e => {
+          if (e && e._id) {
+            const old = tl.find(t => t.id === e._id);
+            if (old) old.deletedAt = now; else tl.push({ id: e._id, deletedAt: now });
+          }
+        });
+        out.tombstones[from] = tl;
+        out.clears[from] = now;
+        out.days[from] = [];
+        out.meta[from] = now;
+      }
+      if (orig.workouts[from]) {
+        const ow = orig.workouts[from];
+        const tm = Object.assign({}, ow._tombstones || {});
+        (ow.exercises || []).forEach(ex => {
+          const eid = ex && (ex._id || ex.id);
+          if (eid) tm[eid] = now;
+          (ex && ex.sets || []).forEach(st => { if (st && st._id) tm[st._id] = now; });
+        });
+        out.workouts[from] = { date: from, _id: 'workout_' + from, exercises: [], _tombstones: tm, updatedAt: now };
+        out.wkMeta[from] = now;
+      }
+      if (orig.weights[from] != null) { out.weights[from] = null; out.wMeta[from] = now; }
+      if (orig.measures[from] && Object.keys(orig.measures[from]).length) { out.measures[from] = {}; out.mMeta[from] = now; }
+      if (Array.isArray(orig.suppLog[from]) && orig.suppLog[from].length) { out.suppLog[from] = []; out.sMeta[from] = now; }
+      if (orig.nudges[from] != null) { out.nudges[from] = null; out.nMeta[from] = now; }
+    });
+    // Destination dates: clear destination if it was only a source; merge if it had unshifted data.
+    plan.moves.forEach(m => {
+      const { from, to } = m;
+      const delta = daysBetween(to, from);
+      const keepDest = !sourceSet.has(to);
+      // Food
+      if (Array.isArray(orig.days[from]) && orig.days[from].length) {
+        const moved = orig.days[from].map(e => {
+          const ne = Object.assign({}, e);
+          if (ne.at) ne.at = shiftIsoDate(ne.at, delta);
+          if (ne.eatenAt) ne.eatenAt = shiftIsoDate(ne.eatenAt, delta);
+          if (ne.loggedAt) ne.loggedAt = shiftIsoDate(ne.loggedAt, delta);
+          ne.updatedAt = now;
+          return ne;
+        });
+        const movedIds = new Set(moved.map(e => e._id).filter(Boolean));
+        if (out.clears[to]) delete out.clears[to];
+        if (Array.isArray(out.tombstones[to])) {
+          const left = out.tombstones[to].filter(t => !movedIds.has(t.id));
+          if (left.length) out.tombstones[to] = left; else delete out.tombstones[to];
+        }
+        out.days[to] = (keepDest && Array.isArray(out.days[to]) && out.days[to].length)
+          ? out.days[to].concat(moved)
+          : moved;
+        out.meta[to] = now;
+      } else if (!keepDest && orig.days[to]) {
+        out.days[to] = []; out.clears[to] = now; out.meta[to] = now;
+      }
+      // Workout
+      if (orig.workouts[from] && Array.isArray(orig.workouts[from].exercises) && orig.workouts[from].exercises.length) {
+        const mw = clone(orig.workouts[from]);
+        mw.date = to;
+        mw._id = 'workout_' + to;
+        if (mw.startedAt) mw.startedAt = shiftIsoDate(mw.startedAt, delta);
+        if (mw.endedAt) mw.endedAt = shiftIsoDate(mw.endedAt, delta);
+        mw.updatedAt = now;
+        mw._tombstones = {};
+        (mw.exercises || []).forEach(ex => {
+          if (!ex) return;
+          ex.updatedAt = now;
+          if (ex.loggedAt) ex.loggedAt = shiftIsoDate(ex.loggedAt, delta);
+          (ex.sets || []).forEach(st => {
+            if (!st) return;
+            st.updatedAt = now;
+            if (st.loggedAt) st.loggedAt = shiftIsoDate(st.loggedAt, delta);
+          });
+        });
+        out.workouts[to] = (keepDest && out.workouts[to] && Array.isArray(out.workouts[to].exercises) && out.workouts[to].exercises.length)
+          ? mergeWorkoutDay(out.workouts[to], mw, out.wkMeta[to] || '', now)
+          : mw;
+        out.wkMeta[to] = now;
+      } else if (!keepDest && orig.workouts[to]) {
+        out.workouts[to] = { date: to, _id: 'workout_' + to, exercises: [], _tombstones: {}, updatedAt: now };
+        out.wkMeta[to] = now;
+      }
+      // Weight
+      if (+(orig.weights[from]) > 0) {
+        out.weights[to] = orig.weights[from];
+        out.wMeta[to] = now;
+      } else if (!keepDest && orig.weights[to] != null) {
+        out.weights[to] = null; out.wMeta[to] = now;
+      }
+      // Measures
+      if (orig.measures[from] && typeof orig.measures[from] === 'object' && Object.keys(orig.measures[from]).length) {
+        out.measures[to] = (keepDest && out.measures[to] && typeof out.measures[to] === 'object')
+          ? Object.assign({}, out.measures[to], orig.measures[from])
+          : clone(orig.measures[from]);
+        out.mMeta[to] = now;
+      } else if (!keepDest && orig.measures[to] && Object.keys(orig.measures[to]).length) {
+        out.measures[to] = {}; out.mMeta[to] = now;
+      }
+      // SuppLog
+      if (Array.isArray(orig.suppLog[from]) && orig.suppLog[from].length) {
+        out.suppLog[to] = (keepDest && Array.isArray(out.suppLog[to]) && out.suppLog[to].length)
+          ? Array.from(new Set(out.suppLog[to].concat(orig.suppLog[from])))
+          : orig.suppLog[from].slice();
+        out.sMeta[to] = now;
+      } else if (!keepDest && Array.isArray(orig.suppLog[to]) && orig.suppLog[to].length) {
+        out.suppLog[to] = []; out.sMeta[to] = now;
+      }
+      // Nudges
+      if (orig.nudges[from] != null) {
+        out.nudges[to] = clone(orig.nudges[from]);
+        out.nMeta[to] = now;
+      } else if (!keepDest && orig.nudges[to] != null) {
+        out.nudges[to] = null; out.nMeta[to] = now;
+      }
+    });
+    return out;
+  }
+
   return {
+    addDaysISO, daysBetween, canCloseDay, dayHasUserData, dayRecordCounts, detectDateShift, buildShiftPlan, buildCompactPlan, applyDateShift,
     nutrientsFrom, resolvePTarget, capGrams, computeEntry, mineRepeats, gaugeGeometry, gaugeFrac, gaugePoint, gaugeArc, gaugePaceTick, GAUGE_HEADROOM, groupMeals, mealRows, mealTimeLabel, shortFoodName, MEAL_GAP_MIN, macrosComplete,
     corridorDrift, DRIFT_MIN_DAYS, singularise,
     completeMacros, macroKcal, KCAL_PER_G,

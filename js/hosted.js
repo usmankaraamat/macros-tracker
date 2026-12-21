@@ -12,8 +12,12 @@ function readHostedSession(){
   try { return JSON.parse(localStorage.getItem(HOSTED_SESSION_KEY)||'null'); } catch(e){ return null; }
 }
 function saveHostedSession(session){
+  const prevId = readHostedSession()?.user?.id || null;
+  const nextId = session?.user?.id || null;
   try { session ? localStorage.setItem(HOSTED_SESSION_KEY,JSON.stringify(session)) : localStorage.removeItem(HOSTED_SESSION_KEY); } catch(e){}
-  window.dispatchEvent(new CustomEvent('eatify:auth', {detail:session?.user || null}));
+  if (prevId !== nextId || (!session && prevId)) {
+    window.dispatchEvent(new CustomEvent('eatify:auth', {detail:session?.user || null}));
+  }
 }
 function consumeHostedAuthRedirect(){
   const raw = location.hash.startsWith('#') ? location.hash.slice(1) : '';
@@ -29,20 +33,28 @@ function consumeHostedAuthRedirect(){
 }
 consumeHostedAuthRedirect();
 
+let _hostedRefreshInFlight = null;
 async function hostedSession(){
+  if (_hostedRefreshInFlight) return _hostedRefreshInFlight;
   let session = readHostedSession();
   if (!session?.access_token) return null;
   if (session.expires_at && session.expires_at > Math.floor(Date.now()/1000)+60 && session.user) return session;
-  if (session.refresh_token && (!session.expires_at || session.expires_at <= Math.floor(Date.now()/1000)+60)) {
-    const r = await fetch(supaUrl().replace(/\/+$/,'')+'/auth/v1/token?grant_type=refresh_token', {
-      method:'POST', headers:hostedAuthHeaders(), body:JSON.stringify({refresh_token:session.refresh_token})
-    });
-    if (!r.ok){ saveHostedSession(null); return null; }
-    session = await r.json(); saveHostedSession(session); return session;
-  }
-  const r = await fetch(supaUrl().replace(/\/+$/,'')+'/auth/v1/user', {headers:hostedAuthHeaders(session.access_token)});
-  if (!r.ok){ saveHostedSession(null); return null; }
-  session.user = await r.json(); saveHostedSession(session); return session;
+  const task = (async ()=>{
+    if (session.refresh_token && (!session.expires_at || session.expires_at <= Math.floor(Date.now()/1000)+60)) {
+      const r = await fetch(supaUrl().replace(/\/+$/,'')+'/auth/v1/token?grant_type=refresh_token', {
+        method:'POST', headers:hostedAuthHeaders(), body:JSON.stringify({refresh_token:session.refresh_token})
+      });
+      if (r.status === 400 || r.status === 401 || r.status === 403){ saveHostedSession(null); return null; }
+      if (!r.ok) return session;   // transient 5xx/429 — keep session instead of logging out
+      session = await r.json(); saveHostedSession(session); return session;
+    }
+    const r = await fetch(supaUrl().replace(/\/+$/,'')+'/auth/v1/user', {headers:hostedAuthHeaders(session.access_token)});
+    if (r.status === 401 || r.status === 403){ saveHostedSession(null); return null; }
+    if (!r.ok) return session;
+    session.user = await r.json(); saveHostedSession(session); return session;
+  })();
+  _hostedRefreshInFlight = task;
+  try { return await task; } finally { _hostedRefreshInFlight = null; }
 }
 function hostedAccountConfigured(){ return !!readHostedSession()?.access_token; }
 async function hostedUser(){ return (await hostedSession())?.user || null; }
@@ -55,7 +67,7 @@ async function sendMagicLink(email){
   if (!r.ok){ const d=await r.json().catch(()=>({})); throw new Error(d.msg||d.message||'Could not send the sign-in link.'); }
 }
 async function signOutHosted(){
-  const session = await hostedSession();
+  const session = await hostedSession().catch(()=>null);
   if (session) await fetch(supaUrl().replace(/\/+$/,'')+'/auth/v1/logout', {method:'POST',headers:hostedAuthHeaders(session.access_token)}).catch(()=>{});
   saveHostedSession(null);
 }
@@ -74,7 +86,7 @@ async function hostedCall(name, body){
   return data;
 }
 async function hostedAI(prompt,imageB64,personalKey){
-  return hostedCall('eatify-ai',{prompt,image:imageB64||'',...(personalKey?{personalKey}:{})});
+  return hostedCall('eatify-ai',{prompt,image:imageB64||'',...(personalKey?{personalKey,model:geminiModel()}:{})});
 }
 async function hostedUSDA(query,personalKey){
   return hostedCall('eatify-usda',{query,...(personalKey?{personalKey}:{})});

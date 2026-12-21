@@ -2082,6 +2082,125 @@ group('mealRows — repeated time-of-day labels, estimate threshold');
 })();
 
 
+// ---- future-date lock & sync-safe date shift / gap collapse ----
+group('canCloseDay — future-date lock');
+(function(){
+  const t = C.canCloseDay('2026-12-21', '2026-12-21');
+  check('closing today is locked', t.allowed === false && t.reason === 'today', JSON.stringify(t));
+  const a = C.canCloseDay('2026-12-22', '2026-12-21');
+  check('active day ahead of wall date is locked', a.allowed === false && a.reason === 'ahead', JSON.stringify(a));
+  const p = C.canCloseDay('2026-12-20', '2026-12-21');
+  check('past open day advances to today', p.allowed === true && p.nextDate === '2026-12-21', JSON.stringify(p));
+  const old = C.canCloseDay('2026-12-18', '2026-12-21');
+  check('far past open day catches up to today', old.allowed === true && old.nextDate === '2026-12-21', JSON.stringify(old));
+})();
+
+group('dateShift & gap collapse — shift back without losing data');
+(function(){
+  const food = (id, d, name) => ({ _id: id, name, grams: 100, kcal: 200, p: 10, c: 20, f: 5, at: d + 'T12:00:00.000Z', eatenAt: d + 'T12:00:00.000Z', loggedAt: d + 'T12:00:00.000Z', updatedAt: d + 'T12:00:00.000Z' });
+  const snap = {
+    days: {
+      '2026-12-17': [food('f1', '2026-12-17', 'Eggs')],
+      '2026-12-19': [food('f2', '2026-12-19', 'Rice')],
+      '2026-12-20': [food('f3', '2026-12-20', 'Chicken')],
+      '2026-12-21': [food('f4', '2026-12-21', 'Oats')]
+    },
+    meta: {}, tombstones: {}, clears: {},
+    workouts: { '2026-12-20': { date: '2026-12-20', _id: 'workout_2026-12-20', exercises: [{ _id: 'ex1', id: 'bench', name: 'Bench', sets: [{ _id: 's1', kg: 60, reps: 8 }] }] } },
+    wkMeta: {},
+    weights: { '2026-12-19': 80, '2026-12-20': 80.2 }, wMeta: {},
+    measures: { '2026-12-21': { waist: 82 } }, mMeta: {},
+    suppLog: { '2026-12-19': ['vitd'] }, sMeta: {},
+    nudges: {}, nMeta: {},
+    activeDate: '2026-12-22'
+  };
+  const det = C.detectDateShift(snap, '2026-12-22', '2026-12-21');
+  check('detects active day 1 day ahead and gap on Dec 18', det.aheadDays === 1 && det.nearestGap && det.nearestGap.gapStart === '2026-12-18' && det.suggestedFrom === '2026-12-19', JSON.stringify(det));
+
+  const plan = C.buildShiftPlan(snap, { fromDate: '2026-12-19', toDate: '2026-12-22', shiftDays: 1, activeDate: '2026-12-22', wallDate: '2026-12-21' });
+  check('shift plan has 3 moves, no collisions, active -> Dec 21', plan.moves.length === 3 && !plan.hasCollisions && plan.activeAfter === '2026-12-21', JSON.stringify(plan));
+  const res = C.applyDateShift(snap, plan, '2026-12-21T18:00:00.000Z');
+  check('food moved Dec 19->18, 20->19, 21->20', res.days['2026-12-18'][0].name === 'Rice' && res.days['2026-12-19'][0].name === 'Chicken' && res.days['2026-12-20'][0].name === 'Oats');
+  check('vacated Dec 21 cleared with tombstone and clear stamp', res.days['2026-12-21'].length === 0 && res.clears['2026-12-21'] === '2026-12-21T18:00:00.000Z' && res.tombstones['2026-12-21'].some(x => x.id === 'f4'));
+  check('workout, weight, measures, supps shifted cleanly', res.workouts['2026-12-19'].exercises[0].id === 'bench' && res.weights['2026-12-18'] === 80 && res.measures['2026-12-20'].waist === 82 && res.suppLog['2026-12-18'][0] === 'vitd');
+  check('food timestamps shifted by -1 day', res.days['2026-12-18'][0].eatenAt.slice(0, 10) === '2026-12-18');
+  check('activeDate moved back to wall date', res.activeDate === '2026-12-21');
+
+  // Compact multi-gap case: Dec 17 empty, Dec 18 logged, Dec 19 empty, Dec 20..22 logged, targetEnd Dec 21
+  const multi = {
+    days: {
+      '2026-12-18': [food('m1', '2026-12-18', 'A')],
+      '2026-12-20': [food('m2', '2026-12-20', 'B')],
+      '2026-12-21': [food('m3', '2026-12-21', 'C')],
+      '2026-12-22': [food('m4', '2026-12-22', 'D')]
+    },
+    meta: {}, tombstones: {}, clears: {}, workouts: {}, wkMeta: {}, weights: {}, wMeta: {}, measures: {}, mMeta: {}, suppLog: {}, sMeta: {}, nudges: {}, nMeta: {},
+    activeDate: '2026-12-22'
+  };
+  const cp = C.buildCompactPlan(multi, { fromDate: '2026-12-17', toDate: '2026-12-22', targetEndDate: '2026-12-21', activeDate: '2026-12-22', wallDate: '2026-12-21' });
+  const cr = C.applyDateShift(multi, cp, '2026-12-21T18:00:00.000Z');
+  check('compact packs trailing block onto Dec 19..21 without moving anything forward',
+    cr.days['2026-12-18'][0].name === 'A' && cr.days['2026-12-19'][0].name === 'B' && cr.days['2026-12-20'][0].name === 'C' && cr.days['2026-12-21'][0].name === 'D' && cr.days['2026-12-22'].length === 0 && cr.activeDate === '2026-12-21');
+})();
+
+group('Regression fixes — sync clears, parser, pins, repeats, goal, fatigue, ternary, gauge');
+(function(){
+  // mergeSyncStates propagates {} (cleared measures) and null (cleared weight)
+  const mc = C.mergeSyncStates(
+    { days: { '2026-12-20': {} }, meta: { '2026-12-20': 't9' } },
+    { days: { '2026-12-20': { waist: 82 } }, meta: { '2026-12-20': 't1' } });
+  check('cleared measures object {} propagates over older remote', mc.days['2026-12-20'] && Object.keys(mc.days['2026-12-20']).length === 0, JSON.stringify(mc));
+  const mn = C.mergeSyncStates(
+    { days: { '2026-12-20': null }, meta: { '2026-12-20': 't9' } },
+    { days: { '2026-12-20': 80 }, meta: { '2026-12-20': 't1' } });
+  check('cleared scalar null propagates over older remote', mn.days['2026-12-20'] === null, JSON.stringify(mn));
+
+  // parseWorkoutLine handles unit immediately before ASCII x
+  const plb = C.parseWorkoutLine('Bench press 135lbsx8');
+  check('135lbsx8 converts lbs to kg', plb.sets.length === 1 && approx(plb.sets[0].kg, 135 * 0.45359237, 0.2) && plb.sets[0].reps === 8, JSON.stringify(plb));
+  const pkg3 = C.parseWorkoutLine('Bench press 60kgx8x3');
+  check('60kgx8x3 parses as 3 sets of 8 at 60kg', pkg3.sets.length === 3 && pkg3.sets.every(s => s.kg === 60 && s.reps === 8), JSON.stringify(pkg3));
+  const pkgMulti = C.parseWorkoutLine('Bench press 60kgx8, 3x4');
+  check('60kgx8, 3x4 parses as 1x8 then 3x4 at 60kg', pkgMulti.sets.length === 4 && pkgMulti.sets[0].reps === 8 && pkgMulti.sets.slice(1).every(s => s.kg === 60 && s.reps === 4), JSON.stringify(pkgMulti));
+  const pkgSpace = C.parseWorkoutLine('Bench press 60kg x 3x8');
+  check('60kg x 3x8 parses as 3 sets of 8 at 60kg', pkgSpace.sets.length === 3 && pkgSpace.sets.every(s => s.kg === 60 && s.reps === 8), JSON.stringify(pkgSpace));
+
+  // FOOD_PINS does not pin raw chicken breast to cooked
+  check('raw chicken breast is not pinned to cooked', C.foodPin('raw chicken breast') === null);
+  check('cooked chicken breast stays pinned', C.foodPin('chicken breast') !== null);
+
+  // mineRepeats keeps distinct same-day dishId servings separate
+  const mr = C.mineRepeats([{ date: '2026-11-08', ledger: [
+    { name: 'Sugar', grams: 20, partOf: 'chai', dishId: 'd1', source: 'USDA' },
+    { name: 'Milk', grams: 100, partOf: 'chai', dishId: 'd1', source: 'USDA' },
+    { name: 'Sugar', grams: 20, partOf: 'chai', dishId: 'd2', source: 'USDA' },
+    { name: 'Milk', grams: 100, partOf: 'chai', dishId: 'd2', source: 'USDA' }
+  ]}]);
+  check('same-day dish servings with distinct dishId do not merge into 4 items', mr.length === 1 && mr[0].items.length === 2, JSON.stringify(mr));
+
+  // projectGoal guards flat/tiny slope and unreliable trend
+  const pgFlat = C.projectGoal({ current: 80, target: 75, ratePerWeek: -1e-12, sePerWeek: 0.01 });
+  check('near-zero slope returns unbounded with null weeks', pgFlat.verdict === 'unbounded' && pgFlat.weeks === null, JSON.stringify(pgFlat));
+  const pgUnrel = C.projectGoal({ current: 80, target: 75, ratePerWeek: -0.5, reliable: false });
+  check('unreliable trend returns thin', pgUnrel.verdict === 'thin', JSON.stringify(pgUnrel));
+
+  // fatigueIndex separates weighted vs unweighted bodyweight sets
+  const fi = C.fatigueIndex([{ kg: 20, reps: 6, bw: true }, { kg: 0, reps: 12, bw: true }]);
+  check('mixed weighted/unweighted BW sets are not fixed-load', fi.applicable === false, JSON.stringify(fi));
+
+  // ternary.isoProteinCrossings deduplicates exact vertex crossing
+  const foods = [{ kcal: 100, p: 40 }, { kcal: 100, p: 30 }, { kcal: 100, p: 10 }];
+  const TVe = [[120, 20], [26, 188], [214, 188]];
+  const cx = C.ternary.isoProteinCrossings(foods, 100, 30, TVe);
+  check('isoProteinCrossings deduplicates vertex crossing and finds opposite edge',
+    cx.length === 2 && Math.hypot(cx[0][0] - cx[1][0], cx[0][1] - cx[1][1]) > 10, JSON.stringify(cx));
+
+  // gaugeGeometry collision moves floor label inside arc
+  const gg = C.gaugeGeometry({ floor: 1700, ceil: 1900, intake: 1200 });
+  const floorRad = Math.hypot(gg.labels.floor.x - gg.cx, gg.labels.floor.y - 4 - gg.cy);
+  check('tight corridor moves floor label inside arc', floorRad < gg.r - 15 && gg.labels.floor.anchor === 'end' && gg.labels.ceil.anchor === 'start', JSON.stringify(gg.labels));
+})();
+
 // ---- summary ----
 const sum = document.getElementById('summary');
 sum.className = failed === 0 ? 'allpass' : 'anyfail';

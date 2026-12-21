@@ -242,7 +242,7 @@ function renderLiftPreview(){
   const id = m ? m.exercise.id : LedgerCore.exerciseId(name);
   // The most recent PRIOR session with this lift — "last time", so today's own entry
   // (which is what is being typed) is never what we compare against.
-  const dates = Object.keys(data.all).filter(d=>d !== VIEW_DATE).sort();
+  const dates = Object.keys(data.all).filter(d=>d < VIEW_DATE).sort();
   let last = null;
   for (let i=dates.length-1; i>=0 && !last; i--){
     const ex = (data.all[dates[i]].exercises||[]).filter(e=>e.id === id)[0];
@@ -253,7 +253,8 @@ function renderLiftPreview(){
   // Top set = the heaviest effective load; that is the number the next top set aims to beat.
   // Falls back to most reps for a bodyweight lift with no weigh-in to resolve a load.
   let top = null, topLoad = -1, topReps = -1;
-  (last.ex.sets||[]).forEach(s=>{
+  const topSet = (last.ex.sets||[]).filter(s => s && !s.warmup);
+  (topSet.length ? topSet : (last.ex.sets||[])).forEach(s=>{
     const load = LedgerCore.setLoad(s, bwKg);
     if (load != null){ if (load > topLoad){ topLoad = load; top = s; } }
     else if (topLoad < 0 && (+s.reps||0) > topReps){ topReps = +s.reps||0; top = s; }
@@ -304,7 +305,7 @@ function liftJumpNotice(x){
   const bwKg = LedgerCore.weightAt(W, VIEW_DATE);
   const proposed = (x.sets||[]).reduce((m,s)=>{ const l = LedgerCore.setLoad(s, bwKg); return l!=null && l>m ? l : m; }, 0);
   if (!(proposed > 0)) return '';
-  const history = Object.keys(all).filter(d=>d!==VIEW_DATE).map(d=>{
+  const history = Object.keys(all).filter(d=>d < VIEW_DATE).map(d=>{
     const e = (all[d].exercises||[]).filter(e=>e.id===x.id)[0];
     return e ? { date: d, sets: e.sets, bodyweightKg: LedgerCore.weightAt(W, d) } : null;
   }).filter(Boolean);
@@ -318,7 +319,7 @@ function liftJumpNotice(x){
 // misread line takes ("8×13, 6x12, 6x11" once became thirteen sets).
 function liftSetCountNotice(x){
   const all = allWorkouts();
-  const history = Object.keys(all).filter(d=>d!==VIEW_DATE).sort()
+  const history = Object.keys(all).filter(d=>d < VIEW_DATE).sort()
     .map(d=>(all[d].exercises||[]).filter(e=>e.id===x.id)[0]).filter(Boolean);
   const chk = LedgerCore.setCountCheck(x.sets, history);
   return chk.flag ? `<div class="lift-jump warn">⚠ ${escapeHtml(chk.message)}</div>` : '';
@@ -473,7 +474,7 @@ function liftPlanDay(){
 }
 function renderLiftSession(all, W){
   const w = all[VIEW_DATE] || workoutFor(VIEW_DATE);
-  document.getElementById('liftDate').textContent = VIEW_DATE===ACTIVE_DATE ? 'today' : VIEW_DATE;
+  document.getElementById('liftDate').textContent = VIEW_DATE===ACTIVE_DATE ? 'today' : prettyDate(VIEW_DATE);
   document.getElementById('liftSplit').textContent = ' · ' + splitForDate(VIEW_DATE);
   const el = document.getElementById('liftSession');
   const exs = w.exercises || [];
@@ -524,6 +525,7 @@ function renderLiftSession(all, W){
     const head = `<div class="xc-h"><b class="xc-n">${escapeHtml(name)}${p ? kindTag(p) : ''}</b><i class="xc-t">${escapeHtml(right)}</i></div>`
       + (p && p.note ? `<div class="xc-note">${escapeHtml(p.note)}</div>` : '')
       + (p && p.gen ? `<div class="xc-note">${escapeHtml(p.gen.reasonText)}</div>` : '')
+      + (p && p.gen && p.gen.notes && p.gen.notes.length ? `<div class="xc-cue">${p.gen.notes.map(escapeHtml).join(' · ')}</div>` : '')
       + (last ? `<div class="xc-last">${escapeHtml(last)}</div>` : '');
     // A planned card is one tap to put that exercise into the logger above.
     const top = p ? `<button type="button" class="xc-add" data-plan="${p.si}:${p.xi}" title="Add ${escapeAttr(p.log)} to the logger">${head}</button>` : head;
@@ -554,7 +556,8 @@ function renderLiftSession(all, W){
   // The generated session says how long it should take and what did not fit.
   const genHead = coachOn ? `<div class="tactical lift-session-read">Planned session · about ${coach.session.minutes} min`
     + (coach.session.legBlock ? ' · leg block first' : '')
-    + (coach.session.dropped.length ? ` · dropped for time: ${coach.session.dropped.map(d => escapeHtml(d.name)).join(', ')}` : '') + '</div>' : '';
+    + (coach.session.dropped.length ? ` · dropped for time: ${coach.session.dropped.map(d => escapeHtml(d.name)).join(', ')}` : '')
+    + ((coach.session.notes||[]).length ? ` · ${coach.session.notes.map(n => escapeHtml(n.text)).join(' · ')}` : '') + '</div>' : '';
   el.innerHTML = genHead + cards.map(card).join('');
   if (coachOn) bindCoachSwaps(el, coach);
   el.querySelectorAll('[data-link]').forEach(b=>{
@@ -585,6 +588,7 @@ function renderLiftSession(all, W){
       const ex = cur.exercises[i];
       if (!ex) return;
       if (liftEditIdx === i) liftEditIdx = null;
+      else if (liftEditIdx != null && i < liftEditIdx) liftEditIdx--;
       const at=new Date().toISOString();cur._tombstones=cur._tombstones||{};
       cur._tombstones[ex._id]=at;(ex.sets||[]).forEach(x=>cur._tombstones[x._id]=at);
       cur.exercises.splice(i,1); saveWorkout(cur); render();
@@ -686,8 +690,14 @@ function bindLiftEditor(w){
     if (!cat.some(c=>c.id===p.id)) saveCatalog(cat.concat([{id:p.id, name:p.name, aliases:[]}]));
     const old=cur.exercises[i],now=new Date().toISOString();cur._tombstones=cur._tombstones||{};
     (old.sets||[]).forEach(s=>cur._tombstones[s._id]=now);
-    cur.exercises[i]={_id:old._id,id:p.id,name:p.name,rir,loggedAt:old.loggedAt,updatedAt:now,
-      sets:p.sets.map(s=>Object.assign({},s,{_id:newRecordId('set'),loggedAt:now,updatedAt:now}))};
+    const exObj = {_id:old._id,id:p.id,name:p.name,rir,loggedAt:old.loggedAt,updatedAt:now,
+      sets:p.sets.map((s,idx)=>{
+        const prev = (old.sets||[])[idx];
+        const warmup = !!(prev && prev.warmup && +prev.kg === +s.kg && +prev.reps === +s.reps);
+        return Object.assign({},s,warmup?{warmup:true}:{},{_id:newRecordId('set'),loggedAt:now,updatedAt:now});
+      })};
+    if (old.equipment) exObj.equipment = old.equipment;
+    cur.exercises[i] = exObj;
     saveWorkout(cur); liftEditIdx = null; haptic(); render();
     toast(`Updated ${p.name}`);
   };
@@ -779,14 +789,14 @@ function renderLiftPicker(all){
 function renderLiftChips(all){
   const el = document.getElementById('liftChips'); if (!el) return;
   const sp = splitForDate(VIEW_DATE);
-  const past = Object.keys(all).filter(x => x !== VIEW_DATE && (all[x].exercises||[]).length).sort();
+  const past = Object.keys(all).filter(x => x < VIEW_DATE && (all[x].exercises||[]).length).sort();
   // Only the last session of TODAY'S split — repeating a different split (offering "Repeat
   // Pull" on a push day) is never what you want, so with no same-split history the chip stays
   // hidden rather than suggesting the wrong day's work.
   const d = past.filter(x => (all[x].split||'') === sp).pop();
   if (!d){ el.hidden = true; el.innerHTML=''; return; }
   el.hidden = false;
-  el.innerHTML = `<span class="chip" id="liftRepeat">${uiIcon('repeat', 14)} Repeat ${escapeHtml(all[d].split || sp)} <small>${d}</small></span>`;
+  el.innerHTML = `<button type="button" class="chip" id="liftRepeat">${uiIcon('repeat', 14)} Repeat ${escapeHtml(all[d].split || sp)} <small>${d}</small></button>`;
   document.getElementById('liftRepeat').onclick = ()=>{
     // Pre-fill last time's loads so logging is mostly confirming numbers, not typing them.
     document.getElementById('liftInput').value = (all[d].exercises||[]).map(ex=>
@@ -943,7 +953,10 @@ function renderLiftCatalog(){
       // compound's built-in secondary muscles must survive a primary tweak, not be flattened
       // to one muscle. (A truly untagged lift has none, so this still writes just the primary.)
       const cur = LedgerCore.exerciseMeta(c).muscles || {};
-      const rest = Object.keys(cur).filter(g=>g!==sel.value).map(g=>({group:g, weight:cur[g]}));
+      const oldPrimary = Object.keys(cur).sort((a,b)=>cur[b]-cur[a])[0];
+      const rest = Object.keys(cur).filter(g=>g!==sel.value).map(g=>({
+        group:g, weight:(g === oldPrimary && cur[g] >= 1) ? 0.5 : cur[g]
+      }));
       c.muscles = [{group: sel.value, weight: 1}].concat(rest);
     });
   });
@@ -1066,11 +1079,14 @@ function renderCatAiReview(){
     toast(`Categorised ${n} exercise${n===1?'':'s'} — tweak any in the table`);
   };
 }
+let _liftHistShowAll = false;
 function renderLiftHistory(all, W){
   const el = document.getElementById('liftHistory'); if (!el) return;
-  const dates = Object.keys(all).filter(d=>(all[d].exercises||[]).length).sort().reverse().slice(0,30);
-  if (!dates.length){ el.innerHTML = '<div class="empty">No sessions logged yet.</div>'; return; }
-  el.innerHTML = dates.map(d=>{
+  const allDates = Object.keys(all).filter(d=>(all[d].exercises||[]).length).sort().reverse();
+  if (!allDates.length){ el.innerHTML = '<div class="empty">No sessions logged yet.</div>'; return; }
+  const limit = _liftHistShowAll ? 60 : 10;
+  const dates = allDates.slice(0, limit);
+  const rows = dates.map(d=>{
     const w = all[d], bwKg = LedgerCore.weightAt(W, d);
     const vol = (w.exercises||[]).reduce((s,ex)=>
       s + LedgerCore.sessionMetrics(ex.sets, {bodyweightKg:bwKg, rir:ex.rir}).volume, 0);
@@ -1087,6 +1103,11 @@ function renderLiftHistory(all, W){
         <span class="ink-dim" style="font-size:var(--fs-1)">${Math.round(vol).toLocaleString()} kg</span></div>
       ${lines}</div>`;
   }).join('');
+  const more = allDates.length > 10
+    ? `<button type="button" class="ghost sm" id="liftHistMore" style="margin-top:8px">${_liftHistShowAll ? 'Show last 10 sessions' : `Show all ${Math.min(60, allDates.length)} sessions`}</button>` : '';
+  el.innerHTML = rows + more;
+  const btn = document.getElementById('liftHistMore');
+  if (btn) btn.onclick = ()=>{ _liftHistShowAll = !_liftHistShowAll; renderLiftHistory(all, W); };
 }
 // The reading no lifting app can produce, because it does not know what you ate.
 const RECOMP_COPY = {
@@ -1107,9 +1128,11 @@ function renderRecomp(rows, W){
   const el = document.getElementById('recompCard'); if (!el) return;
   // Weight over the last six weeks — the same horizon the lift trends use, so the two
   // halves of the comparison are talking about the same stretch of time.
-  const last = W.length ? W[W.length-1].date : null;
-  const recent = last ? W.filter(e => (Date.parse(last)-Date.parse(e.date))/86400000 <= 42) : [];
-  const wt = LedgerCore.weightTrend(recent.length>=2 ? recent : W);
+  const wFiltered = (typeof TREND_START === 'string' && TREND_START) ? W.filter(e => e.date >= TREND_START) : W;
+  const wUse = wFiltered.length >= 2 ? wFiltered : W;
+  const last = wUse.length ? wUse[wUse.length-1].date : null;
+  const recent = last ? wUse.filter(e => (Date.parse(last)-Date.parse(e.date))/86400000 <= 42) : [];
+  const wt = LedgerCore.weightTrend(recent.length>=2 ? recent : wUse);
   // The waist is the third axis: weight and strength alone can't separate a lean gain from
   // a fat gain. Only Logs supplies it, so it may be absent — liftVsWeight ignores a null.
   const waistTr = (typeof waistTrendRecent === 'function') ? waistTrendRecent() : null;
@@ -1178,7 +1201,13 @@ async function refreshLiftPlan(force){
   } catch(e){
     if (e.status === 404 || e.status === 503) saveLiftPlanCache({ checkedAt: new Date().toISOString(), unavailable: true, status: e.status });
     else if (c && !c.unavailable) saveLiftPlanCache(Object.assign({}, c, { error: e.message }));
-  } finally { liftPlanLoading = false; renderLiftPlan(); renderLiftSession(allWorkouts(), weightSeries()); }
+  } finally {
+    liftPlanLoading = false;
+    renderLiftPlan();
+    if (typeof renderCoach === 'function') renderCoach();
+    if (typeof renderCoachWeek === 'function') renderCoachWeek();
+    if (liftEditIdx == null) renderLiftSession(allWorkouts(), weightSeries());
+  }
 }
 // "Barbell RDL — FIRST, free bar" → "Barbell RDL": the calendar's coaching notes are not
 // part of the lift's name, and leaving them in would start a new trend line.
@@ -1198,21 +1227,23 @@ function planLiftName(name){
 }
 function liftLinkHTML(p){
   if (typeof LedgerPlanner === 'undefined') return '';
-  const c = LedgerPlanner.linkCandidates(p.bare, exerciseCatalog(), { limit: 4 }).filter(x => x.id !== p.id).slice(0, 3);
+  const c = LedgerPlanner.linkCandidates(p.x.name || p.bare, exerciseCatalog(), { limit: 4 }).filter(x => x.id !== p.id).slice(0, 3);
   if (!c.length) return '';
   return `<details class="xc-swap"><summary>link to…</summary><div class="xc-swap-opts">${c.map(x =>
     `<button type="button" class="sm ghost" data-link="${escapeAttr(x.id)}" data-cal="${escapeAttr(p.x.name || p.bare)}" data-bare="${escapeAttr(p.bare)}" data-name="${escapeAttr(x.name)}">${escapeHtml(x.name)}</button>`).join('')}</div></details>`;
 }
 function planLastTop(id){
   const all = (liftPreviewData && liftPreviewData.all) || allWorkouts();
-  const dates = Object.keys(all).filter(d => d !== VIEW_DATE).sort();
+  const dates = Object.keys(all).filter(d => d < VIEW_DATE).sort();
   for (let i = dates.length - 1; i >= 0; i--){
     const ex = (all[dates[i]].exercises||[]).filter(e => e.id === id)[0];
     if (ex && (ex.sets||[]).length){
       const bwKg = LedgerCore.weightAt((liftPreviewData && liftPreviewData.W) || weightSeries(), dates[i]);
-      let top = ex.sets[0], topLoad = -1;
-      ex.sets.forEach(s => { const l = LedgerCore.setLoad(s, bwKg); if (l != null && l > topLoad){ topLoad = l; top = s; } });
-      return `last ${dates[i].slice(5)}: ${ex.sets.map(SET_TXT).join(', ')}` + (ex.sets.length > 1 ? ` · top ${SET_TXT(top)}` : '');
+      const workSets = ex.sets.filter(s => s && !s.warmup);
+      const show = workSets.length ? workSets : ex.sets;
+      let top = show[0], topLoad = -1;
+      show.forEach(s => { const l = LedgerCore.setLoad(s, bwKg); if (l != null && l > topLoad){ topLoad = l; top = s; } });
+      return `last ${dates[i].slice(5)}: ${show.map(SET_TXT).join(', ')}` + (show.length > 1 ? ` · top ${SET_TXT(top)}` : '');
     }
   }
   return 'no previous log';

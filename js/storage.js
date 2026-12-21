@@ -79,21 +79,21 @@ function dayClears(){try{return JSON.parse(localStorage.getItem(CLEAR_KEY)||'{}'
 function tombstoneEntry(date,id,stamp){
   if(!id)return;const all=entryTombstones(),list=all[date]||[],at=stamp||new Date().toISOString();
   const old=list.find(t=>t.id===id); if(old)old.deletedAt=at; else list.push({id,deletedAt:at});
-  all[date]=list;localStorage.setItem(TOMBSTONE_KEY,JSON.stringify(all));
+  all[date]=list;try{localStorage.setItem(TOMBSTONE_KEY,JSON.stringify(all));}catch(e){}
 }
 function untombstoneEntry(date,id){
   const all=entryTombstones();if(all[date]){all[date]=all[date].filter(t=>t.id!==id);if(!all[date].length)delete all[date];}
-  localStorage.setItem(TOMBSTONE_KEY,JSON.stringify(all));
+  try{localStorage.setItem(TOMBSTONE_KEY,JSON.stringify(all));}catch(e){}
 }
 function clearDayRecords(date,records,stamp){
   const at=stamp||new Date().toISOString();(records||[]).forEach(r=>tombstoneEntry(date,r&&r._id,at));
-  const c=dayClears();c[date]=at;localStorage.setItem(CLEAR_KEY,JSON.stringify(c));
+  const c=dayClears();c[date]=at;try{localStorage.setItem(CLEAR_KEY,JSON.stringify(c));}catch(e){}
 }
 function restoreDayRecords(date,records){
   const ids=new Set((records||[]).map(r=>r&&r._id).filter(Boolean));
   const all=entryTombstones(); if(all[date]){all[date]=all[date].filter(t=>!ids.has(t.id));if(!all[date].length)delete all[date];}
-  localStorage.setItem(TOMBSTONE_KEY,JSON.stringify(all));
-  const c=dayClears();delete c[date];localStorage.setItem(CLEAR_KEY,JSON.stringify(c));
+  try{localStorage.setItem(TOMBSTONE_KEY,JSON.stringify(all));}catch(e){}
+  const c=dayClears();delete c[date];try{localStorage.setItem(CLEAR_KEY,JSON.stringify(c));}catch(e){}
 }
 
 function migrateLocalData(){

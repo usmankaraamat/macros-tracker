@@ -28,7 +28,8 @@
   </div>
   <div class="daynav">
     <button type="button" id="dayPrev" aria-label="Previous day" title="Previous day"><span data-ui-icon="previous"></span></button>
-    <span class="date" id="dayLabel" aria-live="polite"></span>
+    <button type="button" class="date" id="dayLabel" aria-live="polite" title="Tap to jump to a date"></button>
+    <input type="date" id="dayJump" class="sr-only" aria-label="Jump to date">
     <button type="button" id="dayNext" aria-label="Next day" title="Next day"><span data-ui-icon="next"></span></button>
   </div>
   <div class="head-end">
@@ -44,7 +45,7 @@
 <!-- Sections live in a drawer rather than a bottom bar: the bottom edge now
      belongs to the meal composer, which is what this app is actually for. -->
 <div class="nav-backdrop" id="navBackdrop" hidden></div>
-<nav class="sidebar" id="sidebar" hidden>
+<nav class="sidebar" id="sidebar" aria-label="Sections" hidden>
   <div class="sidebar-head">
     <span class="sidebar-title">Sections</span>
     <button type="button" class="icon-btn" id="navClose" aria-label="Close navigation"><span data-ui-icon="close"></span></button>
@@ -62,6 +63,10 @@
 <div class="notice warn" id="pastBanner" hidden>
   <span class="grow">Editing <b id="pastBannerDate"></b> — not today.</span>
   <button type="button" class="ghost sm" id="backToTodayBtn">Back to today</button>
+</div>
+<div class="notice bad" id="aheadBanner" hidden>
+  <span class="grow" id="aheadBannerText"></span>
+  <button type="button" class="ghost sm" id="fixDatesBannerBtn">Fix dates</button>
 </div>
 
 <!-- ============================== SETTINGS ============================== -->
@@ -236,8 +241,8 @@
         <div><label for="trainEnd">Workout end</label><input type="time" id="trainEnd"></div>
       </div>
       <div class="pill-row">
-        <label class="pill"><input type="checkbox" id="trainAutoLift" hidden> Open on Lift during the workout window</label>
-        <label class="pill"><input type="checkbox" id="trainCycle" hidden> Use different calorie targets on training and rest days</label>
+        <label class="pill"><input type="checkbox" id="trainAutoLift" class="sr-only"> Open on Lift during the workout window</label>
+        <label class="pill"><input type="checkbox" id="trainCycle" class="sr-only"> Use different calorie targets on training and rest days</label>
       </div>
       <div class="targets-grid" id="cycleOffsets" hidden>
         <div><label for="trainOffset">Calories added on training days</label><input type="number" id="trainOffset" step="25" inputmode="numeric"></div>
@@ -311,8 +316,9 @@
   </details>
 </div>
 
+<main>
 <!-- ================================ TODAY ================================ -->
-<main id="tabToday" class="tabview" role="tabpanel" aria-labelledby="tabbtn-today">
+<div id="tabToday" class="tabview" role="tabpanel" aria-labelledby="tabbtn-today">
 
   <section class="today-read" id="todayRead" aria-label="Today's read">
     <span class="today-read-title">Today's read</span>
@@ -338,7 +344,7 @@
   <section class="corridor-card gauge-card" id="instrument" aria-label="Caloric corridor">
     <button type="button" class="pin-toggle card-pin" id="caloriePin" aria-label="Pin calorie summary" aria-pressed="false" title="Keep calories in sight"></button>
     <div class="gauge" id="scale" role="meter" aria-label="Calories against your daily corridor">
-      <svg class="gauge-svg" viewBox="0 0 360 190" aria-hidden="true" focusable="false">
+      <svg class="gauge-svg" viewBox="-8 -8 392 206" aria-hidden="true" focusable="false">
         <path class="g-track" id="gaugeTrack"></path>
         <path class="g-zone" id="gaugeZone"></path>
         <path class="g-proj" id="projCursor" hidden></path>
@@ -411,7 +417,7 @@
         </div>
       </div>
       <div class="pill-row">
-        <label class="pill"><input type="checkbox" id="weighed" checked hidden> Weighed &amp; exact</label>
+        <label class="pill"><input type="checkbox" id="weighed" class="sr-only" checked> Weighed &amp; exact</label>
       </div>
       <button type="button" id="addBtn">Add to ledger</button>
     </div>
@@ -439,6 +445,7 @@
   <section class="panel" id="todayOnly">
     <span class="panel-title">Day</span>
     <button type="button" class="ghost" id="closeDayBtn">Close day and start the next</button>
+    <div class="tactical" id="closeDayHint" hidden style="margin-top:8px"></div>
     <details style="margin-top:12px">
       <summary>Backup and reset</summary>
       <div style="margin-top:10px">
@@ -451,10 +458,10 @@
       </div>
     </details>
   </section>
-</main>
+</div>
 
 <!-- ================================= LOGS ================================ -->
-<main id="tabLogs" class="tabview" role="tabpanel" aria-labelledby="tabbtn-logs" hidden>
+<div id="tabLogs" class="tabview" role="tabpanel" aria-labelledby="tabbtn-logs" hidden>
   <div class="tactical" id="logsDateNote" style="margin-bottom:4px"></div>
 
   <!-- WEIGH-IN -->
@@ -510,10 +517,10 @@
     <div class="tactical" id="suppSummary" hidden></div>
     <div class="tactical" style="margin-top:10px">Add or edit protocols on the <b>Plan</b> tab.</div>
   </section>
-</main>
+</div>
 
 <!-- ================================= PLAN ================================ -->
-<main id="tabPlan" class="tabview" role="tabpanel" aria-labelledby="tabbtn-plan" hidden>
+<div id="tabPlan" class="tabview" role="tabpanel" aria-labelledby="tabbtn-plan" hidden>
   <section class="panel">
     <span class="panel-title">Supplement protocols</span>
     <div class="tactical" style="margin-bottom:4px">Set up which supplements you take, on what schedule, and their per-dose nutrients here. Tick today's doses on the <b>Logs</b> tab.</div>
@@ -558,8 +565,8 @@
             </div>
             <div id="suppPhotoChip" class="photo-chip" hidden>
               <img id="suppPhotoThumb" alt="attached label photo">
-              <span id="suppPhotoName">label photo</span>
-              <button type="button" id="suppPhotoClear" aria-label="Remove photo"><span data-ui-icon="close"></span></button>
+              <span id="suppPhotoName" class="grow">label photo</span>
+              <button type="button" class="icon-btn" id="suppPhotoClear" aria-label="Remove photo"><span data-ui-icon="close"></span></button>
             </div>
             <div class="tactical" id="suppNutriMsg" hidden></div>
             <div id="suppMicroList" style="margin-top:10px"></div>
@@ -572,7 +579,7 @@
             <div class="targets-grid" id="suppElemWrap" hidden>
               <div><label for="suppElemForm">Salt form <span class="sr-sub">(converts to elemental)</span></label>
                 <select id="suppElemForm"></select></div>
-              <div><label for="suppElemHint">&nbsp;</label>
+              <div><div class="field-label" aria-hidden="true">&nbsp;</div>
                 <div class="tactical" id="suppElemHint" style="padding-top:8px"></div></div>
             </div>
             <button type="button" class="sm ghost" id="suppMicroAdd" style="margin-top:6px">Add nutrient</button>
@@ -628,13 +635,13 @@
     </div>
     <div class="tern-msg" id="ternMsg"></div>
   </section>
-</main>
+</div>
 
 <!-- ================================= LIFT ================================ -->
 <!-- Three views behind underlined text tabs. Log today is what you use at the gym; History
      and Catalogue are what you read afterwards. The tab state lives in lift.js and is not
      touched by a re-render, so logging a set never moves you to another view. -->
-<main id="tabLift" class="tabview" role="tabpanel" aria-labelledby="tabbtn-lift" hidden>
+<div id="tabLift" class="tabview" role="tabpanel" aria-labelledby="tabbtn-lift" hidden>
   <div class="lift-tabs" role="tablist" aria-label="Lift views">
     <button type="button" role="tab" id="liftTabLog" data-lifttab="log" aria-selected="true" aria-controls="liftViewLog">Log today</button>
     <button type="button" role="tab" id="liftTabHistory" data-lifttab="history" aria-selected="false" aria-controls="liftViewHistory" tabindex="-1">History</button>
@@ -692,19 +699,21 @@
 
   <!-- ------------------------------ HISTORY ----------------------------- -->
   <div id="liftViewHistory" role="tabpanel" aria-labelledby="liftTabHistory" hidden>
-    <section class="panel">
-      <span class="panel-title">Progression · <span id="liftWindowLbl">last 8 weeks</span></span>
-      <div id="liftTrends"><div class="empty">Log a few sessions and the trends appear here.</div></div>
-      <div class="tactical" style="margin-top:12px">
-        Strength lifts are judged on best-set e1RM; high-rep work on capacity (load × reps-to-failure),
-        because an estimated 1RM stops meaning anything past 12 reps. Only the <i>change</i> in your RIR
-        is ever read, so guessing it consistently is fine — a constant bias cancels out of a trend.
+    <details class="panel" open>
+      <summary><span class="panel-title" style="margin:0">Progression · <span id="liftWindowLbl">last 8 weeks</span></span></summary>
+      <div style="margin-top:12px">
+        <div id="liftTrends"><div class="empty">Log a few sessions and the trends appear here.</div></div>
+        <div class="tactical" style="margin-top:12px">
+          Strength lifts are judged on best-set e1RM; high-rep work on capacity (load × reps-to-failure),
+          because an estimated 1RM stops meaning anything past 12 reps. Only the <i>change</i> in your RIR
+          is ever read, so guessing it consistently is fine — a constant bias cancels out of a trend.
+        </div>
       </div>
-    </section>
-    <section class="panel">
-      <span class="panel-title">Past sessions</span>
-      <div id="liftHistory"><div class="empty">No sessions logged yet.</div></div>
-    </section>
+    </details>
+    <details class="panel">
+      <summary><span class="panel-title" style="margin:0">Past sessions</span></summary>
+      <div id="liftHistory" style="margin-top:12px"><div class="empty">No sessions logged yet.</div></div>
+    </details>
   </div>
 
   <!-- ----------------------------- CATALOGUE ---------------------------- -->
@@ -725,10 +734,10 @@
       <div id="liftCatalog"></div>
     </section>
   </div>
-</main>
+</div>
 
 <!-- ================================ TRENDS =============================== -->
-<main id="tabTrends" class="tabview" role="tabpanel" aria-labelledby="tabbtn-trends" hidden>
+<div id="tabTrends" class="tabview" role="tabpanel" aria-labelledby="tabbtn-trends" hidden>
   <section class="panel">
     <span class="panel-title">Rolling averages</span>
     <div class="avg-grid" id="avgGrid">
@@ -841,6 +850,7 @@
       <div id="histList"><div class="empty">No previous days yet.</div></div>
     </div>
   </details>
+</div>
 </main>
 
 <input type="file" id="importFile" accept="application/json" hidden>

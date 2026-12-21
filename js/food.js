@@ -16,7 +16,7 @@ function initFoods(){
     if (e.source) foodSource[e.name] = e.source;
   });
   const sel = document.getElementById('food');
-  sel.innerHTML = Object.keys(foodBase).map(k=>`<option>${k}</option>`).join('');
+  sel.innerHTML = Object.keys(foodBase).map(k=>`<option value="${escapeAttr(k)}">${escapeHtml(k)}</option>`).join('');
 }
 // Register a resolved food into the picker + registry so it's selectable/reusable.
 function registerFood(name, base, source){
@@ -442,7 +442,7 @@ function renderPendItem(p, i){
   const picker = (p.candidates.length || p.estBase)
     ? `<select id="pf${i}" style="margin-top:6px;font-size:var(--fs-1)">${opts}</select>` : '';
   const warn = pendWarn(p);
-  const warnLine = warn ? `<div class="tactical bad" style="margin-top:6px;font-size:var(--fs-1);padding-left:8px">${warn}</div>` : '';
+  const warnLine = warn ? `<div class="tactical bad" style="margin-top:6px;font-size:var(--fs-1);padding-left:8px">${escapeHtml(warn)}</div>` : '';
   const qv = (p.name||'').replace(/"/g,'&quot;');
   // "You said X → matched Y": the match is shown as a claim to check, not a fact. A
   // database badge says where the numbers came from, never that the match is right,
@@ -476,7 +476,11 @@ function renderPendItem(p, i){
 }
 // Re-run a USDA search for one component with a user-supplied term — the fix when the
 // AI's search word matched the wrong food (e.g. "maida" → wheat flour, not all-purpose).
+let _pendingGen = 0;
 async function researchPending(i){
+  const gen = _pendingGen;
+  const target = pending[i];
+  if (!target) return;
   const inp = document.getElementById('pq'+i);
   const q = (inp && inp.value || '').trim();
   if (!q) return;
@@ -484,15 +488,16 @@ async function researchPending(i){
   const btn = document.querySelector(`[data-research="${i}"]`);
   if (btn){ btn.disabled = true; btn.innerHTML = '<span class="spin"></span>'; }
   try {
-    const est = pending[i].estBase && pending[i].estBase.kcal;
-    const cands = (await foodSearch(q, est, pending[i].prep)).slice(0,6);
+    const est = target.estBase && target.estBase.kcal;
+    const cands = (await foodSearch(q, est, target.prep)).slice(0,6);
+    if (gen !== _pendingGen || pending[i] !== target) return;
     if (cands.length){
-      pending[i].candidates = cands; pending[i].name = q;
+      target.candidates = cands; target.name = q;
       // An explicit search still keeps the first record, unless it is a different food or incomplete.
-      pending[i].sel = LedgerCore.defaultSelection(cands, 0, LedgerCore.foodPin(q), q);
+      target.sel = LedgerCore.defaultSelection(cands, 0, LedgerCore.foodPin(q), q);
     }
     else if (btn){ btn.disabled = false; btn.textContent = '∅'; return; }
-  } catch(e){ if (btn){ btn.disabled = false; btn.textContent = '!'; } return; }
+  } catch(e){ if (gen === _pendingGen && btn){ btn.disabled = false; btn.textContent = '!'; } return; }
   renderPending();
 }
 function renderPending(){
@@ -541,17 +546,22 @@ function renderPending(){
   // or candidate swap rebuilds the list. The re-search term box is exempt from rebuilds
   // so an in-progress query isn't wiped when it loses focus.
   wrap.oninput  = ev => { if (ev.target.id && ev.target.id.startsWith('pq')) return; syncPendingFromDOM(); updatePendItemMacros(); updatePendSummary(); };
-  wrap.onchange = ev => { if (ev.target.id && ev.target.id.startsWith('pq')) return; syncPendingFromDOM(); renderPending(); };
+  // Don't rebuild DOM on grams input blur (pg*) or re-search (pq*) so clicks on Add/Discard aren't swallowed.
+  wrap.onchange = ev => { if (ev.target.id && (ev.target.id.startsWith('pq') || ev.target.id.startsWith('pg'))) return; syncPendingFromDOM(); renderPending(); };
   syncComposerTray();
 }
 // Put the composer back to a bare input: no status, no list, tray closed.
 function clearParseReview(){
+  _pendingGen++;
   pending = [];
   setStatus(document.getElementById('parseStatus'), '');
   renderPending();
 }
 function commitPending(){
   syncPendingFromDOM();
+  const targetDate = VIEW_DATE;
+  const before = ledger.slice();
+  const addedIds = [];
   let added = 0;
   pending.forEach(p=>{
     if (!p.include || !p.grams || p.grams<=0) return;
@@ -565,6 +575,7 @@ function commitPending(){
     if (r.id != null) e.match.id = r.id;
     if (p.prep) e.match.prep = p.prep;
     pushEntry(e);
+    if (e._id) addedIds.push(e._id);
     added++;
   });
   // Nothing to add means the review isn't finished — keep the list up, or the
@@ -573,14 +584,23 @@ function commitPending(){
     toast('Nothing selected — tick at least one item and give it grams.', { tone:'warn' });
     return;
   }
-  const before = ledger.slice(0, ledger.length - added);
   clearParseReview();
   haptic(); save(); render();
   document.getElementById('nlInput').value = '';
   autoGrow();                                  // collapse the composer back to one line
   setMealPhoto(null);
   toast(`Logged ${added} ${added === 1 ? 'item' : 'items'}`,
-    { undo: ()=>{ ledger = before; save(); render(); } });
+    { undo: ()=>{
+      const now = new Date().toISOString();
+      addedIds.forEach(id => tombstoneEntry(targetDate, id, now));
+      if (VIEW_DATE === targetDate){ ledger = before; save(); render(); }
+      else {
+        const drop = new Set(addedIds);
+        let arr = []; try { arr = JSON.parse(localStorage.getItem('ledger_' + targetDate) || '[]'); } catch(err){}
+        try { localStorage.setItem('ledger_' + targetDate, JSON.stringify(arr.filter(x => !x || !drop.has(x._id)))); } catch(err){}
+        stampSyncMeta(targetDate); scheduleSync();
+      }
+    } });
 }
 
 // ---- Meal photo: downscaled client-side, sent to Gemini alongside the text ----
@@ -689,15 +709,26 @@ document.getElementById('addBtn').onclick = ()=>{
   const name = document.getElementById('food').value;
   const grams = parseFloat(document.getElementById('grams').value);
   if (!grams || grams<=0){ document.getElementById('grams').focus(); return; }
+  const base = getBase(name);
+  if (!base){ toast(`No nutrition data found for “${name}”.`, { tone:'warn' }); return; }
+  const targetDate = VIEW_DATE;
   const e = computeEntry(name, grams,
     document.getElementById('weighed').checked,
-    getBase(name), foodSource[name] || 'DB');
+    base, foodSource[name] || 'DB');
   pushEntry(e);
   document.getElementById('grams').value='';
   clearProjection(); haptic();
   save(); render();
   toast(`Logged ${e.name} · ${grams}g`,
-    { undo: ()=>{ ledger.pop(); save(); render(); } });
+    { undo: ()=>{
+      tombstoneEntry(targetDate, e._id);
+      if (VIEW_DATE === targetDate){ ledger = ledger.filter(x => x !== e && (!e._id || x._id !== e._id)); save(); render(); }
+      else {
+        let arr = []; try { arr = JSON.parse(localStorage.getItem('ledger_' + targetDate) || '[]'); } catch(err){}
+        try { localStorage.setItem('ledger_' + targetDate, JSON.stringify(arr.filter(x => !x || x._id !== e._id))); } catch(err){}
+        stampSyncMeta(targetDate); scheduleSync();
+      }
+    } });
 };
 
 // Keyboard: Enter logs / searches. In the composer Enter sends, the way a chat

@@ -21,15 +21,20 @@ Deno.serve(async (request: Request) => {
     .eq('feature', 'eatify_usda').eq('cache_key', cacheKey).gt('expires_at', new Date().toISOString()).maybeSingle();
   if (cached?.value) return json(request, { ...cached.value, cached: true });
 
-  const quota = await reserve(user.id, 'eatify_usda');
+  let quota;
+  try { quota = await reserve(user.id, 'eatify_usda'); }
+  catch (error) { return json(request, { error: (error as Error).message || 'Quota unavailable.' }, 503); }
   const usingPersonal = !quota.allowed && Boolean(personalKey);
   if (!quota.allowed && !usingPersonal) return quotaError(request, quota, 'food searches');
   const key = usingPersonal ? personalKey : Deno.env.get('USDA_API_KEY');
   if (!key) { if (!usingPersonal) await release(user.id, 'eatify_usda'); return json(request, { error: 'Hosted food search is not configured yet.' }, 503); }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 20000);
   try {
     const response = await fetch(`https://api.nal.usda.gov/fdc/v1/foods/search?api_key=${encodeURIComponent(key)}`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ query, dataType: ['Foundation', 'SR Legacy', 'Survey (FNDDS)'], pageSize: 10 }),
+      signal: ctrl.signal,
     });
     const value = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(`USDA ${response.status}`);
@@ -44,5 +49,7 @@ Deno.serve(async (request: Request) => {
   } catch (error) {
     if (!usingPersonal) await release(user.id, 'eatify_usda');
     return json(request, { error: (error as Error).message }, 502);
+  } finally {
+    clearTimeout(timer);
   }
 });

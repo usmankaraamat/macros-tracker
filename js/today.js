@@ -20,11 +20,11 @@ function applyAdaptiveCorridor(){
   if (GOAL.mode !== 'off'){
     const td = computeTDEE();
     if (td.blended > 0){
-      const off = effectiveOffset();
+      const off = effectiveOffset(VIEW_DATE);
       const c = LedgerCore.corridorFromTDEE(td.blended, off, GOAL.band||100);
       FLOOR = c.floor; CEIL = c.ceil;
       CORRIDOR_AUTO = { tdee: td.blended, center: c.center, off,
-        cycled: TRAIN.cycle, training: isTrainingDay(ACTIVE_DATE), split: splitForDate(ACTIVE_DATE) };
+        cycled: TRAIN.cycle, training: isTrainingDay(VIEW_DATE), split: splitForDate(VIEW_DATE) };
       return;
     }
   }
@@ -113,6 +113,7 @@ function renderInstrument(t){
   _lastCorridorKey = key;
 
   renderPace(t, geo);
+  if (typeof updateProjection === 'function') updateProjection();
 }
 
 // Pace marker + protein-aware steering — only meaningful on the live, open day. The marker
@@ -125,8 +126,9 @@ function renderPace(t, geo){
   const live = VIEW_DATE === ACTIVE_DATE;
   if (!live || CEIL <= 0){ mark.setAttribute('hidden', ''); line.hidden = true; return; }
 
-  const nowPst = new Date(Date.now() + TZ_OFFSET_MIN*60000);
-  const h = nowPst.getUTCHours() + nowPst.getUTCMinutes()/60;
+  const nowPst = new Date(Date.now() + tzOffsetMin()*60000);
+  // If an earlier logical day is still open past midnight, pace has reached end-of-day (24h).
+  const h = ACTIVE_DATE < dateStr() ? 24 : (nowPst.getUTCHours() + nowPst.getUTCMinutes()/60);
   const center = (FLOOR + CEIL)/2;
   // Bracketed pace from the meal plan (flat between meals, ramps around each), scaled so the
   // plan total maps to the corridor centre. Falls back to a plain linear ramp with no plan.
@@ -283,7 +285,7 @@ let _keepOpenId = null;
 function clockOf(e){
   const t = Date.parse(e.eatenAt || e.at || '');
   if (!Number.isFinite(t)) return '';
-  const m = (((Math.floor(t/60000) + TZ_OFFSET_MIN) % 1440) + 1440) % 1440;
+  const m = (((Math.floor(t/60000) + tzOffsetMin()) % 1440) + 1440) % 1440;
   return String(Math.floor(m/60)).padStart(2,'0') + ':' + String(m%60).padStart(2,'0');
 }
 function renderLedgerTable(){
@@ -297,7 +299,7 @@ function renderLedgerTable(){
     _prevLedgerLen = 0; _keepOpenId = null;
     return;
   }
-  const meals = LedgerCore.mealRows(ledger, { tzOffsetMin: TZ_OFFSET_MIN, templates: templates() });
+  const meals = LedgerCore.mealRows(ledger, { tzOffsetMin: tzOffsetMin(), templates: templates() });
   if (count) count.textContent = `${meals.length} meal${meals.length===1?'':'s'} · ${ledger.length} item${ledger.length===1?'':'s'}`;
 
   const badgeFor = e => (e.source && e.source !== 'DB')
@@ -381,13 +383,28 @@ function removeEntry(i){
   const e = ledger[i];
   if (!e) return;
   // Keep the meal this entry belonged to open: remember another of its entries, if it has one.
-  const sibling = LedgerCore.mealRows(ledger, { tzOffsetMin: TZ_OFFSET_MIN }).filter(m => m.idx.indexOf(i) >= 0)[0];
+  const sibling = LedgerCore.mealRows(ledger, { tzOffsetMin: tzOffsetMin() }).filter(m => m.idx.indexOf(i) >= 0)[0];
   const other = sibling ? sibling.idx.filter(x => x !== i)[0] : null;
-  tombstoneEntry(VIEW_DATE,e._id);
+  const targetDate = VIEW_DATE;
+  tombstoneEntry(targetDate, e._id);
   ledger.splice(i, 1);
   _keepOpenId = other != null ? ledger[other > i ? other - 1 : other]._id : null;
   save(); render();
-  toast(`Removed ${e.name}`, { undo: ()=>{ untombstoneEntry(VIEW_DATE,e._id); ledger.splice(i, 0, e); _keepOpenId = e._id; save(); render(); } });
+  toast(`Removed ${e.name}`, { undo: ()=>{
+    const now = new Date().toISOString();
+    const restored = Object.assign({}, e, { updatedAt: now });
+    untombstoneEntry(targetDate, e._id);
+    if (VIEW_DATE === targetDate){
+      ledger.splice(Math.min(i, ledger.length), 0, restored);
+      _keepOpenId = restored._id;
+      save(); render();
+    } else {
+      let arr = []; try { arr = JSON.parse(localStorage.getItem('ledger_' + targetDate) || '[]'); } catch(err){}
+      arr.splice(Math.min(i, arr.length), 0, restored);
+      try { localStorage.setItem('ledger_' + targetDate, JSON.stringify(ensureLedgerDay(arr, targetDate))); } catch(err){}
+      stampSyncMeta(targetDate); scheduleSync();
+    }
+  } });
 }
 
 async function editEntryGrams(i){
@@ -412,15 +429,27 @@ async function editEntryGrams(i){
     toast(`No nutrition data stored for ${e.name}.`, { tone: 'warn' });
     return;
   }
+  const targetDate = VIEW_DATE;
   const prev = ledger[i];
   const next = computeEntry(e.name, g, e.weighed, base, e.source, e.partOf);
   next._id=e._id; next.at=e.at; next.eatenAt=e.eatenAt; next.loggedAt=e.loggedAt;
+  if (e.dishId) next.dishId=e.dishId;
   if (e.match) next.match=e.match;
   next.updatedAt=new Date().toISOString();
   ledger[i] = next;
   _keepOpenId = e._id;
   save(); render();
-  toast(`${e.name} set to ${g}g`, { undo: ()=>{ ledger[i] = prev; _keepOpenId = e._id; save(); render(); } });
+  toast(`${e.name} set to ${g}g`, { undo: ()=>{
+    const restored = Object.assign({}, prev, { updatedAt: new Date().toISOString() });
+    if (VIEW_DATE === targetDate){ ledger[i] = restored; _keepOpenId = e._id; save(); render(); }
+    else {
+      let arr = []; try { arr = JSON.parse(localStorage.getItem('ledger_' + targetDate) || '[]'); } catch(err){}
+      const at = arr.findIndex(x => x && x._id === prev._id);
+      if (at >= 0) arr[at] = restored;
+      try { localStorage.setItem('ledger_' + targetDate, JSON.stringify(arr)); } catch(err){}
+      stampSyncMeta(targetDate); scheduleSync();
+    }
+  } });
 }
 
 // ---- render dispatch -------------------------------------------------------
@@ -587,28 +616,43 @@ async function logRepeat(u){
   if (!u) return;
   const grams = await weighSheet(u);
   if (!grams) return;                                  // cancelled, or every ingredient zeroed
+  const targetDate = VIEW_DATE;
   const before = ledger.slice();
+  const addedIds = [];
   let added = 0;
   u.items.forEach((e, idx)=>{
     const g = grams[idx];
     if (!(g > 0)) return;                              // a zeroed ingredient is dropped from this log
-    const base = e.base || DB[e.name];
+    const base = e.base || getBase(e.name);
     if (!base) return;
     if (!foodBase[e.name]) registerFood(e.name, base, e.source);
-    pushEntry(computeEntry(e.name, g, e.weighed, base, e.source, e.partOf));
+    const ne = computeEntry(e.name, g, e.weighed, base, e.source, e.partOf);
+    pushEntry(ne);
+    if (ne._id) addedIds.push(ne._id);
     added++;
   });
   if (!added){ toast(`No nutrition data stored for ${u.name}.`, { tone:'warn' }); return; }
   haptic(); save(); render();
   toast(u.items.length > 1 ? `Logged ${u.name} · ${added} item${added===1?'':'s'}` : `Logged ${u.name}`,
-    { undo: ()=>{ ledger = before; save(); render(); } });
+    { undo: ()=>{
+      const now = new Date().toISOString();
+      addedIds.forEach(id => tombstoneEntry(targetDate, id, now));
+      if (VIEW_DATE === targetDate){ ledger = before; save(); render(); }
+      else {
+        const drop = new Set(addedIds);
+        let arr = []; try { arr = JSON.parse(localStorage.getItem('ledger_' + targetDate) || '[]'); } catch(err){}
+        try { localStorage.setItem('ledger_' + targetDate, JSON.stringify(arr.filter(x => !x || !drop.has(x._id)))); } catch(err){}
+        stampSyncMeta(targetDate); scheduleSync();
+      }
+    } });
 }
 
 let _freqTop = [];
 function renderFrequents(){
   const wrap = document.getElementById('freqChips');
   _freqTop = repeatUnits(6);
-  if (!_freqTop.length){ wrap.hidden = true; wrap.innerHTML=''; syncAddPanel(); return; }
+  // Don't duplicate the exact same repeat chips already shown inside the empty Meals card.
+  if (!_freqTop.length || !ledger.length){ wrap.hidden = true; wrap.innerHTML=''; syncAddPanel(); return; }
   wrap.hidden = false;
   syncAddPanel();
   wrap.innerHTML = _freqTop.map((u,i)=> repeatChipHTML(u, 'data-n', i)).join('');
@@ -623,7 +667,7 @@ function emptyLedgerCell(){
   _emptyTop = repeatUnits(6);
   if (!_emptyTop.length){
     return `<div class="empty-chips">
-      <div class="ec-hint">Nothing logged yet. Describe a meal above, or snap a photo of it —
+      <div class="ec-hint">Nothing logged yet. Describe a meal below, or snap a photo of it —
       the meals you log most will show up here as one-tap repeats.</div></div>`;
   }
   return `<div class="empty-chips">
@@ -688,7 +732,7 @@ function renderTemplates(){
   wrap.innerHTML = list.map((t,i)=>{
     const kcal = Math.round(t.items.reduce((s,e)=> s + (e.base ? computeEntry(e.name,e.grams,e.weighed,e.base,e.source,e.partOf).kcal : 0), 0));
     return `<span class="chip">
-      <button type="button" class="chip-main" data-tpl="${i}" style="all:unset;cursor:pointer">★ ${escapeHtml(t.name)} <small>${t.items.length} items · ${kcal} kcal</small></button>
+      <button type="button" class="chip-main" data-tpl="${i}">★ ${escapeHtml(t.name)} <small>${t.items.length} item${t.items.length===1?'':'s'} · ${kcal} kcal</small></button>
       <button type="button" class="icon-btn" data-tpldel="${i}" aria-label="Delete usual ${escapeAttr(t.name)}" title="Delete usual">${uiIcon('trash', 15)}</button>
     </span>`;
   }).join('');
@@ -756,9 +800,9 @@ function renderMicros(t){
   const wasOpen = prior ? prior.open : false;
 
   const sex = PROFILE.sex==='female' ? 'f' : 'm';
-  const winId = microWindowId();
-  const win = MICRO_WINDOWS.filter(w=>w.id===winId)[0] || MICRO_WINDOWS[1];
-  const avgMode = winId !== 'today';
+  const savedWinId = microWindowId();
+  const seriesAll = microDaysSeries();
+  const winInit = MICRO_WINDOWS.filter(w=>w.id===savedWinId)[0] || MICRO_WINDOWS[1];
 
   // Today's own values (also the fallback data-presence check in per-day mode).
   const suppToday = LedgerCore.sumSuppMicros(supps(), suppLog()[VIEW_DATE] || []);
@@ -766,13 +810,18 @@ function renderMicros(t){
   const todayHas = LedgerCore.MICRO_REF.some(mi => todayVal(mi) > 0);
   const todayCoverage = microCoverageOf(ledger);
 
-  const series = avgMode ? microDaysSeries() : [];
-  const stats  = avgMode ? LedgerCore.microAverages(series, VIEW_DATE, win.days, LedgerCore.MICRO_KEYS) : null;
+  // If no closed days exist yet (Day 1), fall back smoothly to Today instead of hiding the panel.
+  const avgMode = savedWinId !== 'today' && seriesAll.length > 0;
+  const winId = avgMode ? savedWinId : 'today';
+  const win = avgMode ? winInit : MICRO_WINDOWS[0];
+
+  // On the live day, series excludes ACTIVE_DATE, so end the rolling window at yesterday to cover a full N days.
+  const avgEnd = (VIEW_DATE === ACTIVE_DATE) ? prevDayStr(VIEW_DATE) : VIEW_DATE;
+  const stats = avgMode ? LedgerCore.microAverages(seriesAll, avgEnd, win.days, LedgerCore.MICRO_KEYS) : null;
   const histHas = avgMode && stats.loggedDays > 0;
 
-  // Hide entirely only when there is nothing to say: no micros today and, in an average
-  // window, no closed days at all to draw from.
-  if (avgMode ? !series.length : !todayHas){ wrap.hidden = true; return; }
+  // Hide only when there is nothing to show at all (neither today's micros nor any closed days).
+  if (!todayHas && !seriesAll.length){ wrap.hidden = true; return; }
 
   const valOf = avgMode
     ? (mi => stats.byKey[mi.key] ? stats.byKey[mi.key].avg : 0)
@@ -791,10 +840,11 @@ function renderMicros(t){
     const ref = LedgerCore.MICRO_REF.filter(mi => mi.core || valOf(mi) > 0);
     const rows = ref.map(mi=>{
       const val = valOf(mi), target = mi[sex];
+      // Supplement-only micronutrients are not populated by USDA food records, so treat them as supplement-tracked.
       const covObj = avgMode ? (stats.byKey[mi.key]||{}) : (todayCoverage[mi.key]||{});
-      const coverage = avgMode ? covObj.coverage
-        : (covObj.totalKcal>0 ? covObj.knownKcal/covObj.totalKcal : null);
-      const covered = coverage == null || coverage >= .7;
+      const coverage = !mi.core ? null
+        : (avgMode ? covObj.coverage : (covObj.totalKcal>0 ? covObj.knownKcal/covObj.totalKcal : null));
+      const covered = !mi.core || coverage == null || coverage >= .7;
       const rawStatus=LedgerCore.microStatus(val,target,mi.limit);
       // Partial data can prove a floor was reached or a limit was approached/exceeded;
       // it cannot prove that a floor was missed or that a limit was safely stayed under.

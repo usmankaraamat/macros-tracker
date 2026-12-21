@@ -42,7 +42,22 @@ function organiseSettingsPanel(){
   const keyHelp = detailBy('Where to get personal API keys');
   const elsewhere = new Set([training, planner, penalties, keyHelp].filter(Boolean));
   const goal = tail.filter(el => !elsewhere.has(el));
-  const backup = document.querySelector('#todayOnly > details');
+  const backupDetails = document.querySelector('#todayOnly > details');
+  const backupNodes = [];
+  if (backupDetails){
+    [...backupDetails.children].forEach(ch => { if (ch.tagName !== 'SUMMARY') backupNodes.push(ch); });
+  }
+  const shiftRow = document.createElement('div');
+  shiftRow.className = 'footer-actions';
+  shiftRow.style.marginTop = '10px';
+  const shiftBtn = document.createElement('button');
+  shiftBtn.type = 'button';
+  shiftBtn.id = 'shiftDatesBtn';
+  shiftBtn.className = 'ghost';
+  shiftBtn.textContent = 'Repair / shift dates';
+  shiftBtn.onclick = ()=> openDateShiftSheet();
+  shiftRow.appendChild(shiftBtn);
+  backupNodes.push(shiftRow);
 
   const summary = document.createElement('div');
   summary.className = 'settings-effective';
@@ -60,7 +75,8 @@ function organiseSettingsPanel(){
     details.innerHTML = `<summary><span><b>${title}</b><small>${note}</small></span></summary>`;
     const bodyEl = document.createElement('div');
     bodyEl.className = 'settings-section-body';
-    bodyEl.appendChild(buildSettingsHelp(title));
+    const helpEl = buildSettingsHelp(title);
+    if (helpEl) bodyEl.appendChild(helpEl);
     nodes.filter(Boolean).forEach(node => bodyEl.appendChild(node));
     details.appendChild(bodyEl);
     return details;
@@ -75,7 +91,7 @@ function organiseSettingsPanel(){
     group('Food logging & AI', 'Included searches, estimates, and optional API keys.', [...api, penalties, keyHelp], false),
     group('Account & sync', 'Use the same data on your devices.', sync, false),
     group('Review & privacy', 'Send an idea and choose whether to share anonymous counts.', review, false),
-    group('Backup & reset', 'Export, restore, or clear a day.', [backup], false)
+    group('Backup & reset', 'Export, restore, shift dates, or clear a day.', backupNodes, false)
   );
 }
 
@@ -106,7 +122,7 @@ function organiseTrends(){
   const groups = [
     ['Outcome', 'Weight, energy balance, goals, and recomposition.', [find('Weight and intake'), find('Goal projection'), find('Recomp check')]],
     ['Adherence', 'Corridor consistency and the foods shaping it.', [find('Rolling averages'), find('Compliance'), find('Weekly report card'), find('Most logged foods')]],
-    ['Training response', 'Volume, strength, and site measurements together.', [find('Volume per muscle'), find('Tissue vs training')]],
+    ['Training response', 'Volume, strength, consistency, and site measurements together.', [find('Volume per muscle'), find('Training consistency'), find('Tissue vs training')]],
     ['Data trust', 'Sample depth, disagreement, and inspectable history.', [find('Data quality'), find('History')]],
   ];
   const collapse = new Set(['Goal projection', 'Recomp check', 'Weekly report card', 'Tissue vs training']);
@@ -265,7 +281,7 @@ document.getElementById('loadModelsBtn').onclick = async ()=>{
   try {
     const list = await listGeminiModels();
     if (!list.length){ setStatus(st, 'No usable models returned for this key.', 'bad'); return; }
-    document.getElementById('modelList').innerHTML = list.map(n=>`<option value="${n}">`).join('');
+    document.getElementById('modelList').innerHTML = list.map(n=>`<option value="${escapeAttr(n)}">`).join('');
     const field = document.getElementById('geminiModel');
     const cur = field.value.trim();
     if (!list.includes(cur)) {
@@ -307,7 +323,7 @@ document.getElementById('usdaBtn').onclick = async ()=>{
         document.getElementById('grams').focus();
       };
     });
-  } catch(err){ out.innerHTML = `<div class="tactical bad">${err.message}</div>`; }
+  } catch(err){ out.innerHTML = `<div class="tactical bad">${escapeHtml(err.message)}</div>`; }
 };
 
 // ---- NAVIGATION DRAWER ----------------------------------------------------
@@ -315,11 +331,22 @@ document.getElementById('usdaBtn').onclick = async ()=>{
 const navToggleBtn = document.getElementById('navToggle');
 const sidebarEl = document.getElementById('sidebar');
 const navBackdropEl = document.getElementById('navBackdrop');
+function navKeyTrap(ev){
+  if (sidebarEl.hidden) return;
+  if (ev.key === 'Escape'){ ev.preventDefault(); navClose(true); return; }
+  if (ev.key !== 'Tab') return;
+  const f = Array.from(sidebarEl.querySelectorAll('button:not(:disabled):not([hidden]), [href]')).filter(el => el.offsetParent !== null);
+  if (!f.length) return;
+  const first = f[0], last = f[f.length - 1];
+  if (ev.shiftKey && document.activeElement === first){ ev.preventDefault(); last.focus(); }
+  else if (!ev.shiftKey && document.activeElement === last){ ev.preventDefault(); first.focus(); }
+}
 function navOpen(){
   if (!sidebarEl.hidden) return;
   sidebarEl.hidden = false;
   navBackdropEl.hidden = false;
   navToggleBtn.setAttribute('aria-expanded', 'true');
+  document.addEventListener('keydown', navKeyTrap, true);
   const cur = sidebarEl.querySelector('[aria-selected="true"]');
   (cur || sidebarEl.querySelector('button')).focus();
 }
@@ -328,6 +355,7 @@ function navClose(returnFocus){
   sidebarEl.hidden = true;
   navBackdropEl.hidden = true;
   navToggleBtn.setAttribute('aria-expanded', 'false');
+  document.removeEventListener('keydown', navKeyTrap, true);
   if (returnFocus) navToggleBtn.focus();
 }
 navToggleBtn.onclick = ()=> sidebarEl.hidden ? navOpen() : navClose(true);
@@ -503,6 +531,7 @@ function updateProjection(){
 }
 document.getElementById('grams').addEventListener('input', updateProjection);
 document.getElementById('food').addEventListener('change', updateProjection);
+document.getElementById('weighed').addEventListener('change', updateProjection);
 
 // Targets are editable, with the shipped starting values recoverable in one tap.
 function fillTargetInputs(){
@@ -622,7 +651,7 @@ function renderTrainDays(){
   const row = document.getElementById('trainDays'); if (!row) return;
   const split = parseTrainSplit(document.getElementById('trainSplitInput').value);
   row.innerHTML = WEEKDAYS.map((d,i)=>
-    `<label class="pill"><input type="checkbox" data-trainday="${i}" hidden${
+    `<label class="pill"><input type="checkbox" class="sr-only" data-trainday="${i}"${
       LedgerCore.isTrainingSplit(split[i]) ? ' checked' : ''}> ${d}</label>`).join('');
   row.querySelectorAll('[data-trainday]').forEach(cb=>{
     cb.onchange = ()=>{
@@ -670,7 +699,7 @@ document.getElementById('saveTargets').onclick = ()=>{
   if ((pMode==='pct' && p>100) || (cMode==='pct' && cm>100) || (fMode==='pct' && fm>100)){ setStatus(st,'Percentage values cannot exceed 100.','bad'); return; }
   FLOOR=FLOOR_M=f; CEIL=CEIL_M=c; P_CFG={mode:pMode, val:p};
   C_CAP={mode:cMode, val:cm}; F_CAP={mode:fMode, val:fm};
-  saveTargets(); render();
+  saveTargets(); resetMacroFill(); render();
   const note = GOAL.mode!=='off' ? ' Your selected goal is still setting the live calorie range. Choose “Use my calorie range” under Goal to use these numbers directly.' : '';
   setStatus(st,'Daily targets saved.'+note,'good');
 };
@@ -738,7 +767,7 @@ function fillPlanner(){
   document.getElementById('plLower').value = ps.lowerFrequency;
   document.getElementById('plPhase').value = ps.phase;
   document.getElementById('plWeekdays').innerHTML = WEEKDAYS.map(d =>
-    `<label class="pill"><input type="checkbox" data-plday="${d}" hidden${ps.availableWeekdays.indexOf(d) >= 0 ? ' checked' : ''}> ${d}</label>`).join('');
+    `<label class="pill"><input type="checkbox" class="sr-only" data-plday="${d}"${ps.availableWeekdays.indexOf(d) >= 0 ? ' checked' : ''}> ${d}</label>`).join('');
 }
 function readPlannerForm(){
   return {
@@ -789,11 +818,151 @@ document.getElementById('resetBtn').onclick = async ()=>{
   });
   if (!ok) return;
   const before = ledger.slice();
-  clearDayRecords(VIEW_DATE,before);
+  const targetDate = VIEW_DATE;
+  clearDayRecords(targetDate, before);
   ledger = []; save(); render();
   toast(`Cleared ${before.length} ${before.length === 1 ? 'entry' : 'entries'}`,
-    { tone:'warn', undo: ()=>{ restoreDayRecords(VIEW_DATE,before); ledger = before; save(); render(); } });
+    { tone:'warn', undo: ()=>{
+      const now = new Date().toISOString();
+      const restored = before.map(e => Object.assign({}, e, { updatedAt: now }));
+      restoreDayRecords(targetDate, restored);
+      try { localStorage.setItem('ledger_' + targetDate, JSON.stringify(restored)); } catch(e){}
+      stampSyncMeta(targetDate); scheduleSync();
+      if (VIEW_DATE === targetDate){ ledger = restored; render(); }
+    } });
 };
+
+// ---- Repair / shift dates (fix accidental skipped days or zero-logging gaps) ----
+function buildCurrentSnapshot(){
+  return {
+    days: collectDays(), meta: syncMeta(),
+    tombstones: entryTombstones(), clears: dayClears(),
+    workouts: allWorkouts(), wkMeta: workoutMeta(),
+    weights: weightsMap(), wMeta: weightsMeta(),
+    measures: measureMap(), mMeta: measureMeta(),
+    suppLog: suppLog(), sMeta: suppLogMeta(),
+    nudges: nudgeLog(), nMeta: nudgeLogMeta(),
+    activeDate: ACTIVE_DATE
+  };
+}
+function fmtShiftCounts(c){
+  const parts = [];
+  if (c.food) parts.push(`${c.food} food`);
+  if (c.workout) parts.push(`${c.workout} lift`);
+  if (c.weight) parts.push('weight');
+  if (c.measures) parts.push('tape');
+  if (c.supps) parts.push(`${c.supps} supp`);
+  return parts.join(', ') || 'nudge';
+}
+function applySnapshotToStorage(res){
+  Object.keys(res.days || {}).forEach(d => {
+    try { localStorage.setItem('ledger_' + d, JSON.stringify(res.days[d])); } catch(e){}
+  });
+  try { localStorage.setItem(SYNC_META_KEY, JSON.stringify(res.meta || {})); } catch(e){}
+  try { localStorage.setItem(TOMBSTONE_KEY, JSON.stringify(res.tombstones || {})); } catch(e){}
+  try { localStorage.setItem(CLEAR_KEY, JSON.stringify(res.clears || {})); } catch(e){}
+  Object.keys(res.workouts || {}).forEach(d => {
+    try { localStorage.setItem(WK_PREFIX + d, JSON.stringify(res.workouts[d])); } catch(e){}
+  });
+  saveWorkoutMeta(res.wkMeta || {});
+  saveWeights(res.weights || {}, res.wMeta || {});
+  saveMeasures(res.measures || {}, res.mMeta || {});
+  saveSuppLog(res.suppLog || {}, res.sMeta || {});
+  saveNudgeLog(res.nudges || {}, res.nMeta || {});
+  ACTIVE_DATE = VIEW_DATE = res.activeDate || dateStr();
+  try { localStorage.setItem('ledger_active_date', ACTIVE_DATE); } catch(e){}
+}
+function openDateShiftSheet(){
+  const snap = buildCurrentSnapshot();
+  const wall = dateStr();
+  const det = LedgerCore.detectDateShift(snap, ACTIVE_DATE, wall);
+  const compactStart = det.earliestGapStart || LedgerCore.addDaysISO(wall, -14);
+  return openSheet((sheet, close) => {
+    sheet.classList.add('shift-sheet');
+    sheetHead(sheet, 'Repair / shift dates',
+      det.aheadDays
+        ? `Your active day is ${det.aheadDays} day${det.aheadDays===1?'':'s'} ahead of today (${prettyDate(wall)}). Export a backup first if you want an extra copy.`
+        : det.nearestGap
+          ? `Found an empty gap (${prettyDate(det.nearestGap.gapStart)}${det.nearestGap.gapDays>1?' – '+prettyDate(det.nearestGap.gapEnd):''}) before newer logged days.`
+          : 'Move logged entries back by a chosen number of days, or collapse empty zero-logging gaps.');
+
+    const modeWrap = document.createElement('div');
+    modeWrap.className = 'pill-row';
+    modeWrap.style.margin = '10px 0';
+    modeWrap.innerHTML =
+      `<button type="button" class="sm" data-smode="shift">Shift range back</button>` +
+      `<button type="button" class="sm ghost" data-smode="compact">Collapse empty days</button>`;
+    sheet.appendChild(modeWrap);
+
+    const form = document.createElement('div');
+    form.className = 'targets-grid';
+    form.innerHTML =
+      `<div><label for="dsFrom">From date</label><input type="date" id="dsFrom" value="${det.suggestedFrom}"></div>` +
+      `<div><label for="dsTo">To date</label><input type="date" id="dsTo" value="${det.endDate}"></div>` +
+      `<div id="dsShiftWrap"><label for="dsDays">Shift back (days)</label><input type="number" id="dsDays" min="1" max="30" step="1" value="${det.suggestedShift}"></div>`;
+    sheet.appendChild(form);
+
+    const preview = document.createElement('div');
+    preview.className = 'shift-preview';
+    sheet.appendChild(preview);
+
+    const actions = document.createElement('div');
+    actions.className = 'footer-actions';
+    const expBtn = document.createElement('button');
+    expBtn.type = 'button'; expBtn.className = 'ghost'; expBtn.textContent = 'Export backup first';
+    expBtn.onclick = ()=> document.getElementById('exportBtn').click();
+    const cancel = document.createElement('button');
+    cancel.type = 'button'; cancel.className = 'ghost'; cancel.textContent = 'Cancel';
+    cancel.onclick = ()=> close(false);
+    const applyBtn = document.createElement('button');
+    applyBtn.type = 'button'; applyBtn.textContent = 'Apply date shift';
+    actions.append(expBtn, cancel, applyBtn);
+    sheet.appendChild(actions);
+
+    let mode = 'shift', currentPlan = null;
+    const renderPreview = () => {
+      const fromDate = form.querySelector('#dsFrom').value;
+      const toDate = form.querySelector('#dsTo').value;
+      const shiftDays = Math.max(1, Math.min(30, Math.floor(+form.querySelector('#dsDays').value || 1)));
+      form.querySelector('#dsShiftWrap').hidden = mode !== 'shift';
+      currentPlan = mode === 'shift'
+        ? LedgerCore.buildShiftPlan(snap, { fromDate, toDate, shiftDays, activeDate: ACTIVE_DATE, wallDate: wall })
+        : LedgerCore.buildCompactPlan(snap, { fromDate, toDate, targetEndDate: wall, activeDate: ACTIVE_DATE, wallDate: wall });
+      const rows = currentPlan.moves.map(m =>
+        `<div class="shift-row"><span>${escapeHtml(prettyDate(m.from))} → <b>${escapeHtml(prettyDate(m.to))}</b></span>` +
+        `<span class="shift-meta">${escapeHtml(fmtShiftCounts(m.counts))}${m.collision ? ' · <b>merges with existing</b>' : ''}</span></div>`).join('');
+      const activeLine = currentPlan.activeBefore !== currentPlan.activeAfter
+        ? `<div class="tactical good" style="margin-top:8px">Active day: ${escapeHtml(prettyDate(currentPlan.activeBefore))} → <b>${escapeHtml(prettyDate(currentPlan.activeAfter))}</b></div>`
+        : `<div class="tactical" style="margin-top:8px">Active day stays ${escapeHtml(prettyDate(currentPlan.activeAfter))}.</div>`;
+      const warnLine = currentPlan.hasCollisions
+        ? `<div class="tactical warn" style="margin-top:6px">Some destination dates already contain data; entries will be merged non-destructively.</div>` : '';
+      preview.innerHTML = (rows || `<div class="empty">No logged days would move with these settings.</div>`) + activeLine + warnLine;
+      applyBtn.disabled = !currentPlan.moves.length && currentPlan.activeBefore === currentPlan.activeAfter;
+    };
+
+    modeWrap.querySelectorAll('[data-smode]').forEach(b => {
+      b.onclick = () => {
+        mode = b.dataset.smode;
+        modeWrap.querySelectorAll('[data-smode]').forEach(x => x.classList.toggle('ghost', x !== b));
+        if (mode === 'compact') form.querySelector('#dsFrom').value = compactStart;
+        else form.querySelector('#dsFrom').value = det.suggestedFrom;
+        renderPreview();
+      };
+    });
+    form.querySelectorAll('input').forEach(inp => inp.addEventListener('input', renderPreview));
+    applyBtn.onclick = () => {
+      if (!currentPlan) return;
+      const res = LedgerCore.applyDateShift(snap, currentPlan);
+      applySnapshotToStorage(res);
+      initFoods(); load(); updateDayLabel(); render();
+      durableMirrorNow(); scheduleSync();
+      close(true);
+      toast(`Moved ${currentPlan.moves.length} day${currentPlan.moves.length===1?'':'s'} · active day is now ${prettyDate(ACTIVE_DATE)}`, { tone: 'good' });
+    };
+    renderPreview();
+    return applyBtn;
+  });
+}
 // Export EVERY logged day (plus targets) — this is the durable backup, so it must
 // carry the whole history, not just today.
 document.getElementById('exportBtn').onclick = async ()=>{
@@ -839,15 +1008,17 @@ document.getElementById('importFile').onchange = (ev)=>{
           ev.target.value=''; return;
         }
       }
+      const nowIso = new Date().toISOString();
       // Recompute from stored raw fields + carried base so imported entries stay consistent.
-      const rebuild = (l,date) => l.map((e,i) => {
+      const rebuild = (l,date) => ensureLedgerDay((l||[]).map((e,i) => {
         const base = e.base || DB[e.name];
-        if (!(e.name && base && 'weighed' in e)) return ensureEntryMeta(e,date||VIEW_DATE,i);
+        if (!(e.name && base && 'weighed' in e)) return ensureEntryMeta(Object.assign({}, e, { updatedAt: nowIso }),date||VIEW_DATE,i);
         const next=computeEntry(e.name,e.grams,e.weighed,base,e.source,e.partOf);
-        next._id=e._id;next.at=e.at;next.eatenAt=e.eatenAt;next.loggedAt=e.loggedAt;next.updatedAt=e.updatedAt;
+        next._id=e._id;next.at=e.at;next.eatenAt=e.eatenAt;next.loggedAt=e.loggedAt;next.updatedAt=nowIso;
+        if(e.dishId)next.dishId=e.dishId;
         if(e.match)next.match=e.match;
         return ensureEntryMeta(next,date||VIEW_DATE,i);
-      });
+      }), date||VIEW_DATE);
       if (data.days && typeof data.days === 'object') {
         // v2 backup: restore every day + targets.
         const dates = Object.keys(data.days).filter(d=>/^\d{4}-\d{2}-\d{2}$/.test(d));
@@ -857,33 +1028,61 @@ document.getElementById('importFile').onchange = (ev)=>{
           body: 'Days already stored under the same date are overwritten. Everything else is left alone.',
           confirmLabel: 'Restore backup'
         });
-        if (!go) return;
+        if (!go) { ev.target.value=''; return; }
+        // Restore penalties BEFORE rebuilding entries so unweighed kcal/protein match the backup.
+        if (data.pen){
+          INFLATE = 1 + (+data.pen.k||0)/100; DEDUCT = 1 - (+data.pen.p||0)/100;
+          savePens();
+        }
+        // Merge tombstones/clears safely, then clear restored dates so sync won't erase the restore.
+        try {
+          if (data.tombstones && typeof data.tombstones === 'object'){
+            const tm = entryTombstones();
+            Object.keys(data.tombstones).forEach(d => { if (!tm[d]) tm[d] = data.tombstones[d]; });
+            localStorage.setItem(TOMBSTONE_KEY, JSON.stringify(tm));
+          }
+          if (data.clears && typeof data.clears === 'object'){
+            const cl = dayClears();
+            Object.keys(data.clears).forEach(d => { if (!cl[d]) cl[d] = data.clears[d]; });
+            localStorage.setItem(CLEAR_KEY, JSON.stringify(cl));
+          }
+        } catch(e){}
         dates.forEach(d=>{
           const l = rebuild(data.days[d],d);
+          restoreDayRecords(d, l);
           try { localStorage.setItem('ledger_'+d, JSON.stringify(l)); } catch(e){}
           stampSyncMeta(d);                    // imported now = edited now, for sync LWW
           if (d === VIEW_DATE) ledger = l;
         });
-        if(data.tombstones&&typeof data.tombstones==='object')localStorage.setItem(TOMBSTONE_KEY,JSON.stringify(data.tombstones));
-        if(data.clears&&typeof data.clears==='object')localStorage.setItem(CLEAR_KEY,JSON.stringify(data.clears));
         if (data.targets){
-          FLOOR=+data.targets.floor||FLOOR; CEIL=+data.targets.ceil||CEIL;
-          if (data.targets.pCfg) P_CFG={mode:data.targets.pCfg.mode==='pct'?'pct':'g', val:+data.targets.pCfg.val||PROTOCOL.p};
-          else if (+data.targets.p) P_CFG={mode:'g', val:+data.targets.p};
-          if (data.targets.cCap) C_CAP={mode:data.targets.cCap.mode==='pct'?'pct':'g', val:+data.targets.cCap.val||0};
-          else if (+data.targets.cMax) C_CAP={mode:'g', val:+data.targets.cMax};
-          if (data.targets.fCap) F_CAP={mode:data.targets.fCap.mode==='pct'?'pct':'g', val:+data.targets.fCap.val||0};
-          else if (+data.targets.fMax) F_CAP={mode:'g', val:+data.targets.fMax};
-          if (Array.isArray(data.targets.ternDefaults)) TERN_DEFAULTS=data.targets.ternDefaults.slice(0,3)
+          const t = data.targets;
+          if (+t.floor > 0){ FLOOR_M = +t.floor; FLOOR = FLOOR_M; }
+          if (+t.ceil > 0){ CEIL_M = +t.ceil; CEIL = CEIL_M; }
+          if (t.pCfg) P_CFG={mode:t.pCfg.mode==='pct'?'pct':'g', val:+t.pCfg.val||PROTOCOL.p};
+          else if (+t.p) P_CFG={mode:'g', val:+t.p};
+          if (t.cCap) C_CAP={mode:t.cCap.mode==='pct'?'pct':'g', val:+t.cCap.val||0};
+          else if (+t.cMax) C_CAP={mode:'g', val:+t.cMax};
+          if (t.fCap) F_CAP={mode:t.fCap.mode==='pct'?'pct':'g', val:+t.fCap.val||0};
+          else if (+t.fMax) F_CAP={mode:'g', val:+t.fMax};
+          if (t.maint) MAINT={min:+t.maint.min||0, max:+t.maint.max||0};
+          if (t.profile) PROFILE={sex:t.profile.sex==='female'?'female':'male', age:+t.profile.age||0,
+                                  height:+t.profile.height||0, activity:ACTIVITY_MULT[t.profile.activity]?t.profile.activity:'moderate'};
+          if (typeof t.trendStart === 'string') TREND_START = t.trendStart;
+          if (t.goalTargets && typeof t.goalTargets === 'object') GOAL_TARGETS = t.goalTargets;
+          if (typeof t.goalTargetDate === 'string') GOAL_TARGET_DATE = t.goalTargetDate;
+          if (t.goal) GOAL={mode:GOAL_LABEL[t.goal.mode]?t.goal.mode:'off', offset:+t.goal.offset||0, band:+t.goal.band>0?+t.goal.band:100};
+          if (Array.isArray(t.mealPlan)) MEAL_PLAN = t.mealPlan.map(m=>({t:String(m.t||''), kcal:+m.kcal||0, name:String(m.name||'meal')}));
+          if (t.train){ const tn=t.train;
+            TRAIN = { split: Array.isArray(tn.split)&&tn.split.length===7 ? tn.split.map(s=>String(s||'Rest')) : TRAIN.split,
+                      start:String(tn.start||'18:00'), end:String(tn.end||'20:00'),
+                      cycle:!!tn.cycle, trainOffset:+tn.trainOffset||0, restOffset:+tn.restOffset||0,
+                      autoLift: tn.autoLift !== false }; }
+          if (Array.isArray(t.ternDefaults)) TERN_DEFAULTS=t.ternDefaults.slice(0,3)
             .filter(x=>x&&typeof x.name==='string'&&x.base&&typeof x.base==='object');
           // Planner settings come back only when they still validate.
-          if (data.targets.planner && LedgerPlanner.appSettings(data.targets.planner).ok) PLANNER_SETTINGS = data.targets.planner;
+          if (t.planner && LedgerPlanner.appSettings(t.planner).ok) PLANNER_SETTINGS = t.planner;
           saveTargets();
           if(typeof resetTernToDefaults==='function')resetTernToDefaults();
-        }
-        if (data.pen){
-          INFLATE = 1 + (+data.pen.k||0)/100; DEDUCT = 1 - (+data.pen.p||0)/100;
-          savePens();
         }
         fillTargetInputs();
         if (data.weights && typeof data.weights === 'object'){
@@ -947,7 +1146,7 @@ document.getElementById('importFile').onchange = (ev)=>{
             confirmLabel: 'Replace entries',
             tone: 'danger'
           });
-          if (!go) return;
+          if (!go) { ev.target.value=''; return; }
         }
         ledger = rebuild(data.ledger,VIEW_DATE);
       } else throw new Error('no ledger array');
@@ -965,7 +1164,7 @@ document.getElementById('importFile').onchange = (ev)=>{
 // The new SW skipWaiting()s on install; when it takes over an existing page,
 // offer a one-tap reload so the fresh shell actually loads.
 if ('serviceWorker' in navigator) {
-  const hadController = !!navigator.serviceWorker.controller;
+  let hadController = !!navigator.serviceWorker.controller;
   let updateReady = false, offered = false, reloading = false;
 
   // A reload throws away whatever is only in the DOM, so it is safe ONLY when there is
@@ -1004,7 +1203,7 @@ if ('serviceWorker' in navigator) {
     if (act === 'check')  navigator.serviceWorker.getRegistration().then(r => r && r.update()).catch(()=>{});
   };
 
-  navigator.serviceWorker.addEventListener('controllerchange', ()=> apply('activated'));
+  navigator.serviceWorker.addEventListener('controllerchange', ()=> { hadController = true; apply('activated'); });
   window.addEventListener('load', ()=>{
     // updateViaCache:'none' forces the browser to re-fetch sw.js bypassing the HTTP cache,
     // so a new version is detected even while GitHub Pages still serves a cached script.
@@ -1045,18 +1244,38 @@ function requestPersistence(){
 
 async function bootApp(){
 await durableRestore();
+try {
+  const restoredActive = localStorage.getItem('ledger_active_date');
+  if (restoredActive && /^\d{4}-\d{2}-\d{2}$/.test(restoredActive)) {
+    ACTIVE_DATE = restoredActive;
+    VIEW_DATE = ACTIVE_DATE;
+  }
+} catch(e){}
 migrateLocalData();
 document.getElementById('closeDayBtn').onclick = closeDay;
 document.getElementById('backToTodayBtn').onclick = ()=> viewDay(ACTIVE_DATE, true);
+const fixDatesBannerBtn = document.getElementById('fixDatesBannerBtn');
+if (fixDatesBannerBtn) fixDatesBannerBtn.onclick = ()=> openDateShiftSheet();
+const dayLabelBtn = document.getElementById('dayLabel');
+const dayJump = document.getElementById('dayJump');
+if (dayLabelBtn && dayJump){
+  dayLabelBtn.onclick = ()=>{
+    dayJump.max = ACTIVE_DATE;
+    dayJump.value = VIEW_DATE;
+    if (typeof dayJump.showPicker === 'function') { try { dayJump.showPicker(); return; } catch(e){} }
+    dayJump.click();
+  };
+  dayJump.onchange = ()=>{ if (dayJump.value) viewDay(dayJump.value, true); };
+}
 updateDayLabel();
 document.getElementById('suppAnchor').value = ACTIVE_DATE;   // "an ON day you're sure of" defaults to today
 renderSuppDayPick();
 loadTargets(); fillTargetInputs(); loadKeys(); initFoods(); load(); requestPersistence();
-// A logging app opens on Today — except mid-workout, when the thing being logged is sets.
+// A logging app opens on Today — except mid-workout on a training day, when the thing being logged is sets.
 // Launch-time only: never yank the view out from under someone already using the app.
-const _liftOnBoot = TRAIN.autoLift !== false && inWorkoutWindow();
+const _liftOnBoot = TRAIN.autoLift !== false && inWorkoutWindow() && greetingTrainingDay(ACTIVE_DATE);
 showTab(_liftOnBoot ? 'lift' : 'today');   // also renders
-if (_liftOnBoot) toast(`${splitForDate(ACTIVE_DATE)} · ${TRAIN.start}–${TRAIN.end} — opened on Lift.`,
+if (_liftOnBoot) toast(`${isTrainingDay(ACTIVE_DATE) ? splitForDate(ACTIVE_DATE) : 'Training'} · ${TRAIN.start}–${TRAIN.end} — opened on Lift.`,
   { undo: ()=> showTab('today'), undoLabel: 'Today' });
 maybeShowBrief();   // one-line plan for the day, once per day
 maybeOfferEatifyGuide();

@@ -115,8 +115,9 @@ function openSheet(build){
     const onKey = (ev)=>{
       if (ev.key === 'Escape'){ ev.preventDefault(); close(null); return; }
       if (ev.key !== 'Tab') return;
-      const f = sheet.querySelectorAll(
-        'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])');
+      const f = Array.from(sheet.querySelectorAll(
+        'button:not(:disabled):not([hidden]), [href]:not([hidden]), input:not(:disabled):not([hidden]), select:not(:disabled):not([hidden]), textarea:not(:disabled):not([hidden]), [tabindex]:not([tabindex="-1"]):not([hidden])'
+      )).filter(el => el.offsetParent !== null);
       if (!f.length) return;
       const first = f[0], last = f[f.length - 1];
       if (ev.shiftKey && document.activeElement === first){ ev.preventDefault(); last.focus(); }

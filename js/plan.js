@@ -55,7 +55,7 @@ function suppDayLabel(iso, today){
 const SUPP_STRIP_DAYS = 14;
 function renderSupps(){
   const wrap = document.getElementById('suppToday'); if (!wrap) return;
-  document.getElementById('suppDate').textContent = VIEW_DATE===ACTIVE_DATE ? 'today' : VIEW_DATE;
+  document.getElementById('suppDate').textContent = VIEW_DATE===ACTIVE_DATE ? 'today' : prettyDate(VIEW_DATE);
   const list = supps();
   if (!list.length){
     wrap.innerHTML = '<div class="empty">No protocols yet. Add one below and it will tell you whether today is an ON day.</div>';
@@ -137,7 +137,7 @@ function renderSuppToday(){
     const cell = cells[cells.length-1];
     if (cell.due) due.push({ s, taken: cell.taken });
   });
-  if (!due.length){ panel.hidden = true; return; }
+  if (!due.length){ strip.innerHTML = ''; panel.hidden = true; return; }
   panel.hidden = false;
   const outstanding = due.filter(d => !d.taken);
   strip.innerHTML = due.map((d,i)=>
@@ -173,7 +173,7 @@ function renderSuppManage(){
   if (!list.length){ wrap.innerHTML = '<div class="empty">Nothing to manage yet.</div>'; return; }
   wrap.innerHTML = list.map((s,i)=>
     `<div class="supp-row"><div><div>${escapeHtml(s.name)}${s.dose?` <span class="sr-sub">${escapeHtml(s.dose)}</span>`:''}</div>`+
-    `<div class="sr-sub">${suppCadenceText(s)}${s.anchor&&!(s.days&&s.days.length)?` · anchored ${s.anchor}`:''}</div>${suppMicroSummary(s)}</div>`+
+    `<div class="sr-sub">${suppCadenceText(s)}${s.anchor&&!(s.days&&s.days.length)?` · anchored ${escapeHtml(s.anchor)}`:''}</div>${suppMicroSummary(s)}</div>`+
     `<div class="supp-row-btns"><button type="button" class="sm ghost" data-suppedit="${escapeAttr(s.id)}">Edit</button>`+
     `<button type="button" class="sm ghost" data-suppdel="${i}">Remove</button></div></div>`).join('');
   wrap.querySelectorAll('[data-suppedit]').forEach(b=>{
@@ -201,7 +201,7 @@ let SUPP_MICROS = {};
 let suppLabelPhotoB64 = null;
 function renderSuppDayPick(){
   const el = document.getElementById('suppDaysPick'); if (!el) return;
-  el.innerHTML = WEEKDAYS.map((d,i)=>`<span class="chip${SUPP_DAYS_PICK.indexOf(i)>=0?' on':''}" data-suppday="${i}">${d}</span>`).join('');
+  el.innerHTML = WEEKDAYS.map((d,i)=>`<button type="button" class="chip${SUPP_DAYS_PICK.indexOf(i)>=0?' on':''}" data-suppday="${i}" aria-pressed="${SUPP_DAYS_PICK.indexOf(i)>=0}">${d}</button>`).join('');
   el.querySelectorAll('[data-suppday]').forEach(c=>{
     c.onclick = ()=>{
       const i = +c.dataset.suppday, at = SUPP_DAYS_PICK.indexOf(i);
@@ -234,7 +234,7 @@ function renderSuppMicroList(){
   // Registry order, so the chips read top-to-bottom like the panel does.
   el.innerHTML = LedgerCore.MICRO_KEYS.filter(k=>keys.indexOf(k)>=0).map(k=>{
     const r = LedgerCore.microRef(k);
-    return `<span class="chip on" data-micdel="${k}" role="button" tabindex="0" title="Remove">${escapeHtml(r?r.name:k)} ${SUPP_MICROS[k]}${r?r.unit:''} ${uiIcon('close', 12)}</span>`;
+    return `<button type="button" class="chip on" data-micdel="${k}" title="Remove">${escapeHtml(r?r.name:k)} ${SUPP_MICROS[k]}${r?r.unit:''} ${uiIcon('close', 12)}</button>`;
   }).join(' ');
   el.querySelectorAll('[data-micdel]').forEach(c=>{
     c.onclick = ()=>{ delete SUPP_MICROS[c.dataset.micdel]; renderSuppMicroList(); };
@@ -409,7 +409,7 @@ function renderTacticalLine(){
   const remKcal = FLOOR - t.kcal, remP = Math.max(0, P_TARGET - t.p);
   if (t.kcal < 1){ tac.textContent = ''; return; }
   if (remKcal > 0)
-    tac.textContent = `${Math.round(remKcal)} kcal to the floor, ${remP.toFixed(0)}g protein outstanding.`;
+    tac.textContent = '';
   else if (t.kcal <= CEIL)
     tac.textContent = `Inside the corridor with ${Math.round(CEIL - t.kcal)} kcal of ceiling headroom.`;
   else
@@ -429,7 +429,7 @@ function renderBudget() {
 
   if (remKcal <= 0) {
     const headroom = CEIL - t.kcal;
-    if (headroom > 0) {
+    if (headroom >= 0) {
       wrap.innerHTML = `<div class="budget-item"><div class="budget-text">Floor reached, with <strong>${Math.round(headroom)} kcal</strong> of ceiling headroom${remP > 0 ? ` — still <strong>${remP.toFixed(0)}g protein</strong> to cover` : ''}.</div></div>`
         + proteinFixHTML(t, remP);
     } else {
@@ -459,15 +459,49 @@ function renderBudget() {
     return;
   }
 
-  const html = top.map(c =>
-    `<div class="budget-item">
+  const html = top.map((c, idx) =>
+    `<button type="button" class="budget-item budget-btn" data-combo="${idx}" title="Prefill in Today's meal composer">
       <span class="budget-icon">${foodIcon(c.nameA)}</span>
-      <div class="budget-text"><strong>${c.gA}g ${escapeHtml(c.nameA)}</strong> + <strong>${c.gB}g ${escapeHtml(c.nameB)}</strong><br>
-        ${c.kcal} kcal · ${c.p}g protein
-      </div>
-    </div>`).join('');
+      <span class="budget-text"><strong>${c.gA}g ${escapeHtml(c.nameA)}</strong> + <strong>${c.gB}g ${escapeHtml(c.nameB)}</strong><br>
+        ${c.kcal} kcal · ${c.p}g protein · <span class="budget-cta">Use →</span>
+      </span>
+    </button>`).join('');
 
   wrap.innerHTML = `<span class="panel-title" style="margin-bottom:6px">${Math.round(remKcal)} kcal to the floor · ${remP.toFixed(0)}g protein needed</span>` + html;
+  wrap.querySelectorAll('[data-combo]').forEach(btn => {
+    btn.onclick = () => {
+      const c = top[+btn.dataset.combo];
+      if (!c) return;
+      const targetDate = VIEW_DATE;
+      const before = ledger.slice();
+      const baseA = getBase(c.nameA), baseB = getBase(c.nameB);
+      const addedIds = [];
+      if (baseA && c.gA > 0 && baseB && c.gB > 0) {
+        const ea = computeEntry(c.nameA, c.gA, true, baseA, foodSource[c.nameA] || 'DB');
+        const eb = computeEntry(c.nameB, c.gB, true, baseB, foodSource[c.nameB] || 'DB');
+        pushEntry(ea); pushEntry(eb);
+        if (ea._id) addedIds.push(ea._id);
+        if (eb._id) addedIds.push(eb._id);
+        haptic(); save(); render();
+        toast(`Logged ${c.gA}g ${c.nameA} + ${c.gB}g ${c.nameB}`, { undo: () => {
+          const now = new Date().toISOString();
+          addedIds.forEach(id => tombstoneEntry(targetDate, id, now));
+          if (VIEW_DATE === targetDate){ ledger = before; save(); render(); }
+          else {
+            const drop = new Set(addedIds);
+            let arr = []; try { arr = JSON.parse(localStorage.getItem('ledger_' + targetDate) || '[]'); } catch(err){}
+            try { localStorage.setItem('ledger_' + targetDate, JSON.stringify(arr.filter(x => !x || !drop.has(x._id)))); } catch(err){}
+            stampSyncMeta(targetDate); scheduleSync();
+          }
+        }});
+      } else {
+        const nl = document.getElementById('nlInput');
+        if (nl) nl.value = `${c.gA}g ${c.nameA} and ${c.gB}g ${c.nameB}`;
+        showTab('today');
+        if (nl){ nl.focus(); autoGrow(); }
+      }
+    };
+  });
 }
 
 // ---- TERNARY MEAL ENGINEER ----
@@ -477,7 +511,7 @@ function renderBudget() {
 const TV = [[120,20],[26,188],[214,188]];              // triangle vertices: A apex, B, C
 // Slots are distinguished on a chalk ramp, not by hue. Hue in this app means
 // out-of-tolerance, and three arbitrary food slots are not a tolerance state.
-const TCOL = ['var(--chalk)','var(--graphite)','var(--rule-lit)'];
+const TCOL = ['var(--chalk)','var(--c-mut)','#7fb6f0'];
 const tState = { foods:[null,null,null], w:[1/3,1/3,1/3], kcalTouched:false };
 
 function applyTernDefaults(){
@@ -509,7 +543,7 @@ function syncTernSelects(){
       tState.foods[slot] = keys.find(k=>pref.test(k) && !tState.foods.includes(k)) || keys[slot] || keys[0];
     }
     if (sel.options.length !== keys.length || sel.value !== tState.foods[slot]){
-      sel.innerHTML = keys.map(k=>`<option ${k===tState.foods[slot]?'selected':''}>${k}</option>`).join('');
+      sel.innerHTML = keys.map(k=>`<option value="${escapeAttr(k)}"${k===tState.foods[slot]?' selected':''}>${escapeHtml(k)}</option>`).join('');
       sel.value = tState.foods[slot];
     }
   });
@@ -558,7 +592,7 @@ function renderTernary(){
   const knob = `<circle id="ternKnob" cx="${knobXY[0]}" cy="${knobXY[1]}" r="8" class="tern-knob"/>`;
 
   plot.innerHTML =
-    `<svg id="ternSvg" viewBox="-14 -6 268 214" preserveAspectRatio="xMidYMid meet"
+    `<svg id="ternSvg" viewBox="-40 -12 320 228" preserveAspectRatio="xMidYMid meet"
           role="application" tabindex="0"
           aria-label="Drag or use arrow keys to shift the calorie split between the three foods">
        ${tri}${greenSvg}${lineSvg}${dots}${labels}${knob}
@@ -581,7 +615,7 @@ function updateTernReadout(){
 
   const rows = tState.foods.map((n,i)=>
     `<div class="tern-line">
-       <span class="tl-name"><span class="tl-dot" style="background:${TCOL[i]}"></span>${n}</span>
+       <span class="tl-name"><span class="tl-dot" style="background:${TCOL[i]}"></span>${escapeHtml(n)}</span>
        <span class="tl-g">${Math.round(grams[i])} g</span>
      </div>`).join('');
   document.getElementById('ternReadout').innerHTML = rows +
@@ -701,12 +735,16 @@ document.getElementById('ternAdd').onclick = ()=>{
   const kcal = ternTargetKcal();
   if (foods.some(f=>!f||f.kcal<=0) || kcal<=0) return;
   const grams = LedgerCore.ternary.baryToGrams(tState.w, foods, kcal);
+  const targetDate = VIEW_DATE;
   const before = ledger.slice();
+  const addedIds = [];
   let added = 0;
   tState.foods.forEach((name,i)=>{
     const g = Math.round(grams[i]);
     if (g < 1) return;
-    pushEntry(computeEntry(name, g, true, getBase(name), foodSource[name] || 'DB'));
+    const ne = computeEntry(name, g, true, getBase(name), foodSource[name] || 'DB');
+    pushEntry(ne);
+    if (ne._id) addedIds.push(ne._id);
     added++;
   });
   if (!added){
@@ -717,5 +755,15 @@ document.getElementById('ternAdd').onclick = ()=>{
   document.getElementById('ternMsg').textContent =
     `Added ${added} ${added === 1 ? 'item' : 'items'} to the ledger.`;
   toast(`Logged ${added} ${added === 1 ? 'item' : 'items'} from the engineer`,
-    { undo: ()=>{ ledger = before; save(); render(); } });
+    { undo: ()=>{
+      const now = new Date().toISOString();
+      addedIds.forEach(id => tombstoneEntry(targetDate, id, now));
+      if (VIEW_DATE === targetDate){ ledger = before; save(); render(); }
+      else {
+        const drop = new Set(addedIds);
+        let arr = []; try { arr = JSON.parse(localStorage.getItem('ledger_' + targetDate) || '[]'); } catch(err){}
+        try { localStorage.setItem('ledger_' + targetDate, JSON.stringify(arr.filter(x => !x || !drop.has(x._id)))); } catch(err){}
+        stampSyncMeta(targetDate); scheduleSync();
+      }
+    } });
 };
