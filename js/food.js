@@ -49,24 +49,24 @@ async function usdaSearch(query, estKcal, prep){
     // the right food, fall back to a plain search; identity checks still apply there.
     const aq = LedgerCore.aliasQuery(q, prep);
     if (aq){
-      const ranked = await usdaFetchRanked(aq, q, estKcal);
+      const ranked = await usdaFetchRanked(aq, q, estKcal, prep);
       if (ranked.some(f => !LedgerCore.identityIssue(f.name, q))) return ranked;
     }
-    return usdaFetchRanked(q, q, estKcal);
+    return usdaFetchRanked(q, q, estKcal, prep);
   }
   // Pinned ingredient: search USDA for the pinned description itself, so the entry we
   // want is actually in the ten results rather than buried behind the raw cuts. Rank
   // with the user's own words so the REST of the list still reflects what was asked for.
-  const ranked = await usdaFetchRanked(pin.query, q, estKcal);
+  const ranked = await usdaFetchRanked(pin.query, q, estKcal, prep);
   if (ranked.some(f => LedgerCore.pinMatches(f, pin))) return LedgerCore.applyPin(ranked, pin);
   // USDA didn't return the pinned entry (description drift, or the dataType filter hid
   // it). Better a normal search on what the user said than whatever the pinned query
   // happened to hit — costs one extra call, and only on the failure path.
-  return usdaFetchRanked(q, q, estKcal);
+  return usdaFetchRanked(q, q, estKcal, prep);
 }
 // apiQuery is what USDA is asked for; rankQuery is what the results are scored against.
 // They differ only for pinned ingredients (see above).
-async function usdaFetchRanked(apiQuery, rankQuery, estKcal){
+async function usdaFetchRanked(apiQuery, rankQuery, estKcal, prep){
   // POST with a JSON body — the documented form. Passing dataType as an array here
   // avoids the URL-encoding quirks that make the GET query 400 on spaces/parens.
   const body = JSON.stringify({
@@ -102,7 +102,7 @@ async function usdaFetchRanked(apiQuery, rankQuery, estKcal){
     d = await r.json();
   }
   const foods = (d.foods||[]).map(f => ({ id:f.fdcId, name:f.description, base:nutrientsFrom(f) }));
-  return LedgerCore.rankFoods(foods, rankQuery, estKcal);
+  return LedgerCore.rankFoods(foods, rankQuery, estKcal, prep || {});
 }
 // Local reference records (home roti, paratha, ...) first, then USDA. A USDA failure
 // still returns the local records when there are some, so roti resolves offline too.
@@ -256,6 +256,7 @@ ${photoClause}
 Break composite or prepared dishes (samosa, biryani, sandwich, burger, pizza slice, curry, paratha, wrap, etc.) into their base single-ingredient components — the nutrient database only has reliable data for simple ingredients, not assembled dishes. Each component gets its own estimated grams; the components of one dish should sum to roughly that dish's total weight. When a dish is fried, oily, or served in a curry or gravy, add a "cooking oil" component for the absorbed fat — with a realistic gram estimate, since this is the only place that fat gets counted.
 Leave naturally single-ingredient foods (an egg, an apple, grilled chicken, rice, milk) as ONE item — never split those. Also keep everyday breads and flatbreads that the database stores as finished items — chapati, roti, naan, tortilla, pita, plain bread, idli, dosa — as ONE item under their common name (e.g. "chapati", "roti"); do NOT split those into flour and water.
 Never output water, ice, plain black coffee or unsweetened tea, or any other zero-calorie liquid as an item — they carry no macros and only distort the totals.
+When no weight is given, use these cooked weights for Pakistani servings unless the text or photo says otherwise: 1 home roti 50 g, 1 tandoori roti or naan 120 g, 1 paratha 120 g, 1 katori of daal or salan 150 g, 1 plate of rice, pulao or biryani 300 g, 1 cup of chai 100 g whole milk plus 8 g sugar (no sugar if the user says without), 1 cake rusk 15 g, 1 egg 50 g. Multiply by the count stated.
 Return JSON: {"items":[{"name":<short generic single-ingredient name good for a USDA database search>,`+
 `"partOf":<the dish this component came from, or "" if it was logged as a plain food>,`+
 `"grams":<number, estimate a realistic portion if none is stated>,`+
@@ -494,7 +495,7 @@ async function researchPending(i){
     if (cands.length){
       target.candidates = cands; target.name = q;
       // An explicit search still keeps the first record, unless it is a different food or incomplete.
-      target.sel = LedgerCore.defaultSelection(cands, 0, LedgerCore.foodPin(q), q);
+      target.sel = LedgerCore.defaultSelection(cands, 0, LedgerCore.foodPin(q), q, target.prep || {});
     }
     else if (btn){ btn.disabled = false; btn.textContent = '∅'; return; }
   } catch(e){ if (gen === _pendingGen && btn){ btn.disabled = false; btn.textContent = '!'; } return; }
@@ -689,7 +690,7 @@ document.getElementById('parseBtn').onclick = async ()=>{
         // top match's calories are wildly off the estimate (USDA returned the wrong food).
         // A pinned ingredient (e.g. chicken → cooked breast) skips both and takes the pin.
         // A record that is a different food or is missing macros is never the default.
-        sel: LedgerCore.defaultSelection(candidates, estBase && estBase.kcal, LedgerCore.foodPin(it.name), it.name),
+        sel: LedgerCore.defaultSelection(candidates, estBase && estBase.kcal, LedgerCore.foodPin(it.name), it.name, prep),
         include: true
       });
     }

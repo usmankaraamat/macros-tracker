@@ -552,13 +552,16 @@
   // estKcal (optional) = a trusted per-100g calorie prior, e.g. the AI's estimate for the
   // ingredient. Candidates whose energy density is wildly off that prior get down-ranked
   // on a log scale: 100 vs 880 kcal is punished hard, 165 vs 200 barely at all.
-  function rankFoods(foods, query, estKcal) {
+  // prep (optional) = {state, addedFat}: a record in the wrong state (raw mince for cooked
+  // mince) sinks too. Unknown state on meat, fish and pulses is read as cooked.
+  function rankFoods(foods, query, estKcal, prep) {
     const ql = ' ' + (query || '').toLowerCase() + ' ';
     return foods.map((f, i) => {
       let s = scoreFood(f.name, ql);
       // A different food, or an incomplete record, sinks below every plausible one.
       if (identityIssue(f.name, query)) s -= 30;
       if (f.base && f.base.incomplete) s -= 15;
+      if (prep && prepIssue(f.name, query, prep)) s -= 20;
       const k = f.base && f.base.kcal;
       if (estKcal > 0 && k > 0) s -= Math.min(24, 8 * Math.abs(Math.log(k / estKcal)));
       return { f, s, i };
@@ -583,7 +586,7 @@
     // Forcing breast-meat-only onto "chicken thigh" or "fried chicken" would trade one
     // wrong number for a worse one, so those keep the normal ranked search.
     when: /\bchicken\b/,
-    not: /\b(raw|uncooked|thighs?|drumsticks?|wings?|legs?|livers?|hearts?|gizzards?|skin|whole|ground|minced?|nuggets?|patty|patties|sausages?|salami|bacon|broth|stock|soup|fried|breaded)\b/,
+    not: /\b(raw|uncooked|thighs?|drumsticks?|wings?|legs?|livers?|hearts?|gizzards?|skin|whole|ground|minced?|nuggets?|patty|patties|sausages?|salami|bacon|broth|stock|soup|fried|breaded|keema|qeema|kheema|biryani|pulao|pulav|pilaf|pilau|curry|salan|shorba|karahi|handi|korma|qorma|haleem|nihari|kofta|kebabs?|kababs?|samosas?|rolls?|burgers?|sandwich(?:es)?|shawarma|pizza|salad)\b/,
     // ("grilled" / "roasted" / "tandoori" chicken is still chicken breast in practice and the
     // cooked entry is the right answer for it — only coatings, organs and other cuts are out.)
     query: 'Chicken, broilers or fryers, breast, meat only, cooked, stewed',
@@ -647,7 +650,90 @@
   // The query strings marked (verified) were replayed against USDA on 17 Oct 2026
   // (macros-tracker-review-2026-10-17/curated-query-replays.json). The others rely on
   // `need`: if USDA returns nothing that satisfies it, the AI estimate is used instead.
+  // egg, ground meat, yogurt, skimmed milk, flours, biscuit, rusk and chocolate were added on
+  // 23 Dec 2026. Each query is the name of a record USDA has already returned to this app
+  // (they are in the exported ledger), so the wording is known to exist.
   const FOOD_ALIASES = [{
+    // "egg" returned "Egg, creamed" (7.8 g protein against 12.6) in 4 of 10 parses.
+    id: 'egg', label: 'a whole egg',
+    when: /\b(eggs?|anda|anday)\b/,
+    not: /\b(whites?|yolks?|fried|omelet\w*|scrambled|poached|creamed|noodles?|rolls?|curry|salan|salad|sandwich|plant|duck|quail|paratha|burger|rice|custard|powder|substitute|biryani|pulao|halwa|pudding)\b/,
+    query: prep => prep.state === 'raw' ? 'Egg, whole, raw' : 'Egg, whole, cooked, hard-boiled',
+    need: /^eggs?, whole\b/,
+    avoid: /\b(fried|omelet|scrambled|dried)\b/
+  }, {
+    id: 'chicken-mince', label: 'ground chicken',
+    when: /\bchicken\b.*\b(minced?|keema|qeema|ground)\b|\b(minced?|keema|qeema|ground)\b.*\bchicken\b/,
+    query: prep => prep.state === 'raw' ? 'Chicken, ground, raw' : 'Chicken, ground, crumbles, cooked, pan-browned',
+    need: /\bchicken, ground\b/
+  }, {
+    id: 'lamb-mince', label: 'ground lamb or mutton',
+    when: /\b(mutton|lamb|goat)\b.*\b(minced?|keema|qeema|ground)\b|\b(minced?|ground)\b.*\b(mutton|lamb|goat)\b/,
+    query: prep => prep.state === 'raw' ? 'Lamb, ground, raw' : 'Lamb, ground, cooked, broiled',
+    need: /\blamb, ground\b/
+  }, {
+    id: 'beef-mince', label: 'ground beef',
+    when: /\bbeef\b.*\b(minced?|keema|qeema|ground)\b|\b(minced?|ground)\b.*\bbeef\b|^\s*(keema|qeema|mince)\s*$/,
+    query: prep => prep.state === 'raw' ? 'Beef, ground, raw' : 'Beef, ground',
+    need: /\bbeef, ground\b/,
+    avoid: /\bpatty\b/
+  }, {
+    // "gram flour" returned "Pigeon peas (red gram), mature seeds, raw".
+    id: 'besan', label: 'gram flour (besan)',
+    when: /\b(besan|gram flour|chickpea flour)\b/,
+    query: () => 'Chickpea flour (besan)',
+    need: /\b(chickpea flour|besan)\b/
+  }, {
+    id: 'kidney', label: 'kidney beans',
+    when: /\b(kidney beans?|rajmah?)\b/,
+    query: prep => prep.state === 'raw' || prep.state === 'dry'
+      ? 'Beans, kidney, red, mature seeds, raw' : 'Beans, kidney, red, mature seeds, cooked, boiled, without salt',
+    need: /\bkidney\b/,
+    // "Kidney beans, NFS" (177 kcal) already includes cooking fat.
+    avoid: /\b(curry|soup|chili|0% moisture|nfs|(?<!no added |no )fat added)\b|with fat/
+  }, {
+    // "Yogurt, NFS" (94 kcal) averages in sweetened yogurt; home dahi is plain whole-milk.
+    id: 'yogurt', label: 'plain yogurt',
+    when: /\b(yogh?urt|dahi|curd)\b/,
+    not: /\b(greek|low[- ]?fat|non-?fat|fat[- ]free|skim\w*|fruit|flavou?red|vanilla|sweet\w*|frozen|drink|liquid|strawberry|mango|chocolate|honey|raita|bean|bhalla|baray)\b/,
+    query: () => 'Yogurt, plain, whole milk',
+    need: /^yogurt, (plain|whole milk, plain)\b/,
+    avoid: /\b(nonfat|skim)\b/
+  }, {
+    // "skimmed milk" is not USDA's word: it returned "Milk, NFS" (52 kcal, not 34).
+    id: 'skim-milk', label: 'skimmed milk',
+    when: /\b(skim|skimmed|non-?fat|fat[- ]free) milk\b(?!,? powder)/,
+    not: /\b(powder|powdered|dry|dried)\b/,
+    query: () => 'Milk, fat free (skim)',
+    need: /^milk, (fat free|nonfat|skim)/
+  }, {
+    id: 'maida', label: 'white wheat flour',
+    when: /\bmaida\b/,
+    query: () => 'Wheat flour, white, all-purpose, unenriched',
+    need: /\b(wheat flours?|flour, wheat)\b/,
+    avoid: /\bwhole\b/
+  }, {
+    id: 'rusk', label: 'rusk',
+    when: /\brusks?\b/,
+    query: () => 'Crackers, rusk toast',
+    need: /\brusk\b/
+  }, {
+    // A USDA "Biscuit" is a soft American bread roll. What is called a biscuit here is a cookie.
+    id: 'biscuit', label: 'a sweet biscuit (cookie)',
+    when: /\bbiscuits?\b/,
+    not: /\b(chocolate|cream|wafer|oreo|sandwich|lady ?finger|coconut|peanut|salted|zeera|buttermilk)\b/,
+    query: (prep, q) => /\bdigestives?\b/.test(q) ? 'Graham crackers' : 'Cookies, butter, commercially prepared, enriched',
+    need: /^(cookies?|graham crackers?|crackers, graham)\b/,
+    avoid: /\b(chocolate|coconut|batter|dough|mix|brownies?|marshmallow|peanut|fudge|sandwich|reduced)\b/
+  }, {
+    // Plain "chocolate" returned "Waffle, chocolate". Chocolate as a flavour of something
+    // else ("chocolate cake") does not match this.
+    id: 'chocolate', label: 'chocolate',
+    when: /^\s*(milk |dark |plain )?chocolate( bars?| pieces?)?\s*$/,
+    query: (prep, q) => /\bdark\b/.test(q) ? 'Chocolate, dark, 60-69% cacao solids' : 'Candies, milk chocolate',
+    need: /^(cand(y|ies), (milk )?chocolate|milk chocolate|chocolate candy|chocolate, dark)\b/,
+    avoid: /\b(filled|coated|caramel|nuts?|almonds?)\b/
+  }, {
     id: 'lentils', label: 'lentils',
     when: /\b(masoor|red lentils?|lentils?|da?al|dhal)\b/,
     not: /\b(moong|mung|chana|urad|maash|mash|makhani)\b/,
@@ -705,7 +791,7 @@
     not: /\b(bao|cinnamon|honey|sweet|hot cross|chelsea|sticky)\b/,
     query: () => 'Roll, white, hamburger bun',
     need: /\b(rolls?|buns?)\b/,
-    avoid: /\b(bao|cinnamon|honey|sweet|on bun|no bun|sloppy|chili|veggie burger|sandwich)\b/
+    avoid: /\b(hamburger,|patty|on (\w+[ -]){0,2}bun|bao|cinnamon|honey|sweet|no bun|sloppy|chili|veggie burger|sandwich)\b/
   }, {
     id: 'vermicelli', label: 'wheat vermicelli or pasta',
     when: /\b(vermicelli|seviyan|sewai|sevai|sawaiyan)\b/,
@@ -725,7 +811,8 @@
   // The USDA query an alias sends; null when no alias applies. prep = {state, addedFat}.
   function aliasQuery(query, prep) {
     const a = foodAlias(query);
-    return a ? a.query(prep || {}, String(query || '').toLowerCase()) : null;
+    const q = String(query || '').toLowerCase();
+    return a ? a.query(COOKED_NAME.test(q) ? Object.assign({}, prep, { state: 'cooked' }) : prep || {}, q) : null;
   }
   // Categories that are a different food, whatever their calories, unless the query
   // itself asks for them ("protein shake" may match a supplement; "milk powder" may not).
@@ -738,7 +825,17 @@
     { re: /\bmade from soy\b/, unless: /\bsoy\b/, what: 'a soy product' },
     { re: /\bbao\b/, unless: /\bbao\b/, what: 'a bao bun' },
     { re: /\bsugar[- ]free\b/, unless: /\b(sugar[- ]free|diet|zero)\b/, what: 'a sugar-free product' },
-    { re: /\b(candies|candy)\b/, unless: /\b(candy|candies|sweets?)\b/, what: 'a candy' },
+    { re: /\b(candies|candy)\b/, unless: /\b(candy|candies|sweets?|chocolates?|marshmallows?|toffee|jell(y|ies))\b/, what: 'a candy' },
+    // Finished dishes and baked goods standing in for an ingredient. All of these reached the
+    // ledger: "fish" as "Fish curry" (5 g protein, not 22), "chocolate" as "Waffle, chocolate",
+    // "hamburger bun" as a whole hamburger, "cookie butter" as "Cookie, peanut butter".
+    { re: /\b(curry|soup|casserole|hamburger, |cheeseburger|on (\w+[ -]){0,2}bun|creamed|mole sauce|stew(?! meat)|salad(?! greens))\b/,
+      unless: /\b(curry|salan|soup|shorba|casserole|(ham|cheese)?burgers?|creamed|stew|salad|karahi|masala)\b/, what: 'a finished dish' },
+    { re: /\b(waffles?|cookies?|cakes?|doughnuts?|muffins?|brownies?|ice creams?|puddings?)\b/,
+      unless: /\b(waffles?|cookies?|biscuits?|cakes?|rusks?|oreos?|dough?nuts?|donuts?|muffins?|brownies?|ice[- ]?creams?|kulfi|puddings?|kheer|custard|wafers?|desserts?|sweets?|pastry|pastries|shortbread|sponge|cones?|sundaes?|cream rolls?)\b/, what: 'a baked good or dessert' },
+    { re: /^\s*bread\b/, unless: /\b(breads?|toasts?|rotis?|chapp?att?is?|phulkas?|naans?|nans?|kulcha|parath?as?|pitas?|puris?|baguette|sandwich(es)?|flatbreads?|tortillas?|crumbs?|slices?|loaf|sourdough|buns?|rolls?)\b/, what: 'a bread' },
+    { re: /\bpeanut\b/, unless: /\b(peanuts?|groundnuts?|nuts?)\b/, what: 'a peanut product' },
+    { re: /\b(feet|giblets|gizzards?|livers?|hearts?|necks?|tongue|brains?)\b/, unless: /\b(feet|foot|giblets|gizzards?|livers?|kaleji|hearts?|necks?|tongue|brains?|maghaz|pota|paye|artichoke)\b/, what: 'offal' },
     // The app's cached "milk solids" search returns "Cheese, cotija, solid" — the likely
     // route by which Cotija landed inside gulab jamun on 18 Aug and 5 Oct (review 2026-10-17).
     { re: /\bcheese\b/, unless: /\b(cheese|paneer|cheddar|mozzarella|cotija|feta|parmesan|ricotta|halloumi)\b/, what: 'a cheese' }
@@ -746,7 +843,7 @@
   // Words that describe preparation or portion, not which food it is.
   const PREP_WORDS = new Set(('cooked raw boiled fried deep shallow pan plain homemade home made fresh frozen ' +
     'cooking small large medium piece pieces slice slices sliced chopped grilled roasted baked steamed ' +
-    'stewed mashed dry dried with without and the added salt nfs style').split(' '));
+    'stewed mashed dry dried with without and the added salt nfs style ground minced mince seed seeds').split(' '));
   // Regional and spelling variants: a query word may be satisfied by any of these.
   const FOOD_SYNONYMS = {
     dal: ['lentil'], daal: ['lentil'], dhal: ['lentil'], ghee: ['ghee', 'butter'],
@@ -758,8 +855,14 @@
     mince: ['beef', 'lamb', 'mutton', 'chicken', 'ground'], mutton: ['mutton', 'lamb', 'goat'],
     gosht: ['mutton', 'lamb', 'goat', 'beef'], sabzi: ['vegetable'],
     // Stemming "fries" gives "fri", which matches "Calamari, fried" (app cache, 17 Oct 2026).
-    fries: ['fries', 'french fr'], chips: ['chips', 'french fr']
+    fries: ['fries', 'french fr'], chips: ['chips', 'french fr'],
+    salan: ['salan', 'curry'], kabab: ['kabab', 'kebab'], kebab: ['kabab', 'kebab'],
+    korma: ['korma', 'qorma'], qorma: ['korma', 'qorma'], oreo: ['oreo', 'sandwich'], chilli: ['chil'], chili: ['chil']
   };
+  // Words that only name a broad class. "mascarpone cheese" is not matched by "Cheese,
+  // Monterey" just because both are cheese; the specific word has to appear when there is one.
+  const CLASS_WORDS = new Set('cheese sauce biscuit biscuits cookie cookies vegetable vegetables mixed sweet food spread filling'.split(' '));
+  const DISH_WORDS = new Set('karahi curry salan biryani handi korma qorma nihari haleem kofta kebab kabab tikka'.split(' '));
   const stemWord = w => w.replace(/(es|s)$/, '');
   // A word with listed synonyms matches only itself or those, never a stem of itself.
   const wordForms = w => FOOD_SYNONYMS[w] ? [w].concat(FOOD_SYNONYMS[w]) : [stemWord(w)];
@@ -776,10 +879,35 @@
       if (alias.avoid && alias.avoid.test(n)) return `not ${alias.label}`;
       return alias.need.test(n.trim()) ? '' : `not ${alias.label}`;
     }
-    const words = q.split(/[^a-z]+/).filter(w => w.length > 2 && !PREP_WORDS.has(w));
-    if (!words.length) return '';
+    const all = q.split(/[^a-z]+/).filter(w => w.length > 2 && !PREP_WORDS.has(w));
+    if (!all.length) return '';
+    // A named dish has to be that dish: "chicken karahi" is not matched by plain chicken.
+    const dish = all.find(w => DISH_WORDS.has(w));
+    if (dish && !(FOOD_SYNONYMS[dish] || [dish]).some(f => n.includes(f))) return `not a ${dish} record`;
+    const specific = all.filter(w => !CLASS_WORDS.has(w));
+    const words = specific.length ? specific : all;
     const hit = words.some(w => wordForms(w).some(f => n.includes(f)));
     return hit ? '' : `“${String(query).trim()}” does not appear in this record`;
+  }
+  // Raw versus cooked, for foods whose weight changes a lot in the pan. Raw mince is 143 kcal
+  // and 17 g protein per 100 g, cooked 189 and 23, so the wrong state misses a quarter of the
+  // protein. Only a stated raw/dry weight accepts a raw record; unknown is read as cooked, as
+  // the aliases and the chicken pin already do. Fruit, vegetables and eggs are left alone:
+  // their raw records are close enough to be the right answer.
+  const STATE_MATTERS = /\b(chicken|beef|mutton|lamb|goat|gosht|veal|turkey|fish|prawns?|shrimps?|minced?|keema|qeema|lentils?|da?al|dhal|chana|chickpeas?|beans?|rajma|rice|chawal|pasta|macaroni|spaghetti)\b/;
+  const COOKED_NAME = /\b(cooked|boiled|steamed)\b/;
+  function prepIssue(foodName, query, prep) {
+    const n = String(foodName || '').toLowerCase();
+    const q = String(query || '').toLowerCase();
+    if (!STATE_MATTERS.test(q) || /\b(flour|besan|oil|stock|broth|sauce)\b/.test(q)) return '';
+    const state = prep && prep.state;
+    // The name wins over the state field: the parser has sent "cooked lentils" marked dry.
+    const wantRaw = !COOKED_NAME.test(q) && (state === 'raw' || state === 'dry' || /\b(raw|uncooked|dry|dried)\b/.test(q));
+    const cooked = /\b(cooked|boiled|stewed|roasted|grilled|broiled|braised|baked|fried|pan-browned|from raw|canned|sauteed)\b/.test(n);
+    const raw = !cooked && /\b(raw|uncooked|dry)\b/.test(n);
+    if (raw && !wantRaw) return 'this record is for the raw or dry weight';
+    if (cooked && wantRaw) return 'this record is for the cooked weight';
+    return '';
   }
 
   // ---- Local reference records -------------------------------------------------
@@ -796,7 +924,29 @@
     base: { kcal, p, f, c, sug, cBasis: 'available',
       _known: { kcal: true, p: true, f: true, c: true, sug: true, fsug: true } }
   });
+  // Finished desi dishes, for when a dish is logged whole ("biryani") rather than split into
+  // ingredients. Pakistan Food Composition Table (revised 2001), printed pages 49-52, per 100 g
+  // edible portion. Its chapal kabab (5 g protein), shami kabab (3 g fat) and gajar halwa
+  // (410 kcal) are left out: they do not look like the fried or home versions people eat.
+  const PKFCT = (no, name, kcal, p, f, c, fib) => ({
+    id: 'pkfct:' + no, name: `${name} (Pakistan FCT ${no})`, src: 'Pakistan FCT 2001',
+    base: { kcal, p, f, c, fib: fib == null ? 0 : fib, cBasis: 'available',
+      _known: { kcal: true, p: true, f: true, c: true, fib: fib != null, sug: false, fsug: false } }
+  });
   const LOCAL_FOODS = {
+    aloGosht:     PKFCT(3, 'Aloo gosht, potato and meat salan', 120, 7.0, 4.0, 13.0, 2.0),
+    pulaoMeat:    PKFCT(6, 'Pulao gosht, rice with beef', 179, 11.0, 6.0, 18.9, 1.1),
+    chickenCurry: PKFCT(9, 'Chicken curry (salan)', 167, 9.8, 8.5, 11.7, 0),
+    haleem:       PKFCT(10, 'Haleem', 156, 10.2, 2.0, 23.2, 1.0),
+    friedFish:    PKFCT(11, 'Machli, fried fish', 237, 23.7, 14.2, 1.8, 0.3),
+    biryani:      PKFCT(13, 'Biryani, rice with meat', 197, 9.1, 6.7, 23.8, 0.8),
+    halwaSuji:    PKFCT(14, 'Halwa suji (sooji)', 337, 2.9, 12.0, 52.1, null),   // printed fibre, 12 g, is not credible for semolina, sugar and ghee
+    zarda:        PKFCT(15, 'Zarda, sweet rice', 246, 4.5, 4.0, 46.5, 0.5),
+    kheer:        PKFCT(16, 'Kheer, rice pudding', 125, 3.6, 2.7, 18.2, 0.2),
+    pulaoPlain:   COFID('11-968', 'Pulao (pilau rice), plain, homemade', 134, 2.5, 3.7, 24.3, 0.8),
+    pakora:       COFID('15-620', 'Pakora, vegetable, takeaway', 293, 8.4, 22.0, 16.5, 1.5),
+    raita:        COFID('17-832', 'Raita, homemade', 57, 4.4, 2.4, 5.8, 5.8),
+    lassiSweet:   COFID('12-373', 'Lassi, sweetened', 65, 2.6, 0.9, 12.3, 11.9),
     chapatiPlain: COFID('11-459', 'Chapati, made without fat', 202, 7.3, 1.0, 43.7, 1.6),
     chapatiFat:   COFID('11-987', 'Chapati, made with fat', 328, 8.1, 12.8, 48.3, 1.8),
     paratha:      COFID('11-1104', 'Paratha, homemade', 333, 7.8, 14.4, 45.8, 0.7),
@@ -820,6 +970,23 @@
       return /\b(mooli|radish)\b/.test(q) ? [L.parathaMooli, L.paratha] : [L.paratha];
     if (/\b(puris?|pooris?)\b/.test(q)) return [L.puri];
     if (/\bgulab\s*ja(m|mu)[a-z]*\b/.test(q)) return [L.gulabHome, L.gulabRetail];
+    // Whole dishes. A part of a dish ("biryani rice", "curry sauce") is not the dish: it
+    // comes from the parser with its meat and oil listed separately, so it stays out.
+    if (/\b(masala|spices?|sauce|powder|paste|gravy|leaves|dough|batter|mix)\b/.test(q)) return [];
+    const meatless = /\b(veg\w*|aloo|potato|egg|anda|prawn|matar|peas?|chana|plain)\b/.test(q);
+    if (/\bbiryani\b/.test(q) && !/\brice\b/.test(q)) return meatless ? [] : [L.biryani];
+    if (/\b(pulao|pulav|pilau)\b/.test(q) && !/\brice\b/.test(q))
+      return /\b(chicken|beef|mutton|gosht|lamb|meat|yakhni)\b/.test(q) ? [L.pulaoMeat, L.pulaoPlain] : [L.pulaoPlain, L.pulaoMeat];
+    if (/\b(aloo|alu)\s+(gosht|ghosht)\b/.test(q)) return [L.aloGosht];
+    if (/\bchicken\s+(curry|salan)\b/.test(q) && !/\brice\b/.test(q)) return [L.chickenCurry];
+    if (/\bhaleem\b/.test(q)) return [L.haleem];
+    if (/\b(fried (fish|machh?li)|(fish|machh?li) fry)\b/.test(q)) return [L.friedFish];
+    if (/\b(sooji|suji|semolina)\b.*\bhalwa\b|\bhalwa\b.*\b(sooji|suji)\b/.test(q)) return [L.halwaSuji];
+    if (/\bzarda\b/.test(q)) return [L.zarda];
+    if (/\bkheer\b/.test(q)) return [L.kheer];
+    if (/\bpakor[ai]s?\b/.test(q)) return [L.pakora];
+    if (/\braita\b/.test(q)) return [L.raita];
+    if (/\blassi\b/.test(q) && !/\b(salt\w*|namkeen|plain|mango)\b/.test(q)) return [L.lassiSweet];
     return [];
   }
 
@@ -835,13 +1002,15 @@
   // incomplete record is never the default, however close its calories are — calories
   // are a sanity check on a match, not evidence of one.
   const SEL_LN_TOL = Math.log(1.8);   // >1.8x or <0.55x off the prior = wrong food, not mere imprecision
-  function defaultSelection(ranked, estKcal, pin, query) {
+  // prep (optional): a record in the wrong state (see prepIssue) is not picked by default either.
+  function defaultSelection(ranked, estKcal, pin, query, prep) {
     if (!ranked || !ranked.length) return 'est';
     if (pin) {
       const p = ranked.findIndex(f => pinMatches(f, pin));
       if (p >= 0) return 'u' + p;
     }
-    const sound = f => !(f.base && f.base.incomplete) && !(query && identityIssue(f.name, query));
+    const sound = f => !(f.base && f.base.incomplete) && !(query && identityIssue(f.name, query))
+      && !(query && prep && prepIssue(f.name, query, prep));
     if (!(estKcal > 0)) {                               // no prior to judge against
       const j = ranked.findIndex(sound);
       return 'u' + Math.max(0, j);                      // no estimate to fall back to: keep the top match, flagged
@@ -2071,8 +2240,9 @@
     if (!s) return null;
     let rir = null, bw = false;
     // "rir 2", "rir:2", "@rir2", "2 rir" — the reversed form is checked first, being the
-    // more specific pattern.
-    s = s.replace(/(\d+(?:\.\d+)?)\s*rir\b/i, (m, d) => { rir = +d; return ' '; });
+    // more specific pattern — unless a bare number follows: in "8, 8, 6 rir 2" the 6 is the last
+    // set's reps and the 2 is the RIR.
+    s = s.replace(/(\d+(?:\.\d+)?)\s*rir\b(?!\s*[:=@]?\s*\d+(?:\.\d+)?(?!\d|\.\d|\s*(?:kg|kilo|lb|pound|[x×*])))/i, (m, d) => { rir = +d; return ' '; });
     if (rir == null) s = s.replace(/\brir\s*[:=@]?\s*(\d+(?:\.\d+)?)/i, (m, d) => { rir = +d; return ' '; });
     // "bw" is usually glued to what follows — "bwx12", "bw+10x6" — so a word boundary
     // cannot find it. Each form is rewritten into the ordinary grammar: an added load
@@ -2099,7 +2269,7 @@
     const hasUnit = /\d\s*(?:kgs?|kilos?|lbs?|pounds?)(?=\b|[x×*\d\s]|$)/i.test(rest) || /@\s*\d/.test(rest);
 
     const sets = [];
-    let ctxW = null, ctxR = null, bad = 0, loadFirst = false;
+    let ctxW = null, ctxR = null, bad = 0, loadFirst = false, partial = false;
     rest.split(/[,;]|\band\b|&/i).map(c => c.trim()).filter(Boolean).forEach(chunk => {
       let c = chunk.replace(/^sets?\s*#?\s*\d+\s*[:.\-]?\s*/i, '');   // "set 1" is a label, not a count
       let w = null, r = null, count = 1, joinedWeightX = false;
@@ -2149,6 +2319,9 @@
         else if (!(loadFirst && g[0] >= ctxW * 0.4) && g[0] <= 6 && g[1] >= 5) { count = g[0]; r = g[1]; }
         else { w = g[0]; r = g[1]; loadFirst = true; }
       } else if (singles.length >= 2) {
+        // "60kg 8 8 6" has no commas, so only the first count is read. Say so: "8 3" could be two
+        // sets or 8 reps for 3 sets, and guessing would put a wrong number in the log.
+        if (singles.length > (w == null ? 2 : r == null ? 1 : 0)) partial = true;
         if (w == null) { w = singles[0]; r = singles[1]; } else if (r == null) r = singles[0];
       } else if (singles.length === 1) {
         if (r == null) r = singles[0]; else if (w == null) w = singles[0];
@@ -2162,11 +2335,11 @@
       const n = Math.max(1, Math.min(20, Math.round(count)));
       for (let i = 0; i < n; i++) sets.push(bw ? { kg: w, reps: r, bw: true } : { kg: w, reps: r });
     });
-    return { name: name, sets: sets, rir: rir, bw: bw,
+    return { name: name, sets: sets, rir: rir, bw: bw, partial: partial,
              error: sets.length ? null : (bad ? 'could not read the sets' : 'no sets found') };
   }
   function parseWorkout(text, known) {
-    const exercises = [], unresolved = [], errors = [];
+    const exercises = [], unresolved = [], errors = [], partial = [];
     String(text || '').split(/[\n;]+/).forEach(line => {
       const p = parseWorkoutLine(line);
       if (!p) return;
@@ -2181,9 +2354,10 @@
                    matched: !!m, score: m ? m.score : 0,
                    sets: p.sets, rir: p.rir, bw: p.bw };
       exercises.push(ex);
+      if (p.partial) partial.push(String(line).trim());
       if (!m) unresolved.push(ex.name);
     });
-    return { exercises: exercises, unresolved: unresolved, errors: errors };
+    return { exercises: exercises, unresolved: unresolved, errors: errors, partial: partial };
   }
   // A starting catalogue so the first session parses against something. It is a seed, not
   // a whitelist: anything unrecognised is offered as a new exercise to confirm.
@@ -2952,6 +3126,31 @@
     if (typeof str !== 'string' || !/^\d{4}-\d{2}-\d{2}/.test(str)) return str;
     return addDaysISO(str.slice(0, 10), -deltaDays) + str.slice(10);
   }
+  // How full the browser's store is. Chromium allows 5,242,880 characters of keys plus values
+  // per site (measured, Edge, Dec 2026). Past the cap every write fails, so say so well before it.
+  const STORAGE_CAP_CHARS = 5242880, STORAGE_WARN_AT = 0.8;
+  function storageLevel(usedChars) {
+    const pct = Math.max(0, +usedChars || 0) / STORAGE_CAP_CHARS;
+    return { pct, warn: pct >= STORAGE_WARN_AT };
+  }
+
+  // Restoring a backup's exercise list. The app starts with SEED_EXERCISES, so "skip any id that is
+  // already here" threw away every muscle map and alias saved on a built-in lift. A record still
+  // identical to its seed holds no local work, so the backup's version fills it; an edited one wins.
+  function mergeCatalogBackup(local, backup) {
+    const seed = {}, out = (local || []).slice(), at = {};
+    SEED_EXERCISES.forEach(s => { seed[s.id] = JSON.stringify(s); });
+    out.forEach((c, i) => { if (c && c.id) at[c.id] = i; });
+    let changed = 0;
+    (backup || []).forEach(c => {
+      if (!c || !c.id || !c.name) return;
+      const i = at[c.id];
+      if (i == null) { at[c.id] = out.push(c) - 1; changed++; }
+      else if (JSON.stringify(out[i]) === seed[c.id] && JSON.stringify(c) !== seed[c.id]) { out[i] = c; changed++; }
+    });
+    return { list: out, changed };
+  }
+
   function canCloseDay(activeDate, wallDate) {
     if (!activeDate || !wallDate || !/^\d{4}-\d{2}-\d{2}$/.test(activeDate) || !/^\d{4}-\d{2}-\d{2}$/.test(wallDate))
       return { allowed: false, nextDate: null, reason: 'invalid' };
@@ -3302,13 +3501,13 @@
   }
 
   return {
-    addDaysISO, daysBetween, canCloseDay, dayHasUserData, dayRecordCounts, detectDateShift, buildShiftPlan, buildCompactPlan, applyDateShift,
+    addDaysISO, daysBetween, storageLevel, mergeCatalogBackup, canCloseDay, dayHasUserData, dayRecordCounts, detectDateShift, buildShiftPlan, buildCompactPlan, applyDateShift,
     nutrientsFrom, resolvePTarget, capGrams, computeEntry, mineRepeats, gaugeGeometry, gaugeFrac, gaugePoint, gaugeArc, gaugePaceTick, GAUGE_HEADROOM, groupMeals, mealRows, mealTimeLabel, shortFoodName, MEAL_GAP_MIN, macrosComplete,
     corridorDrift, DRIFT_MIN_DAYS, singularise,
     completeMacros, macroKcal, KCAL_PER_G,
     solveFridge, budgetCombos, scoreFood, rankFoods, defaultSelection, proteinFix, weightTrend, robustWeightTrend,
     FOOD_PINS, foodPin, pinMatches, applyPin,
-    FOOD_ALIASES, foodAlias, aliasQuery, identityIssue, LOCAL_FOODS, localCandidates, LIFT_ABBR,
+    FOOD_ALIASES, foodAlias, aliasQuery, identityIssue, prepIssue, LOCAL_FOODS, localCandidates, LIFT_ABBR,
     fatEstimate, bmrMifflin, calibrateTDEE, corridorFromTDEE, mealPaceKcal, microStatus,
     energyBalance, balanceCheck, BALANCE_MIN_DAYS,
     projectGoal, requiredRate, projectionConfidence, PROJ_Z,

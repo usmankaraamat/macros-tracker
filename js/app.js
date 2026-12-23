@@ -963,6 +963,14 @@ function openDateShiftSheet(){
     return applyBtn;
   });
 }
+// How old the newest backup file is. Local to this device, because the file is too.
+function showLastExport(){
+  const el = document.getElementById('lastExport'), at = getKey('ledger_last_export');
+  const days = at ? LedgerCore.daysBetween(at, dateStr()) : null;
+  el.textContent = days == null ? 'No backup made on this device yet.'
+    : days <= 0 ? 'Last backup: today.' : `Last backup: ${days} day${days === 1 ? '' : 's'} ago.`;
+  el.classList.toggle('ink-warn', days == null || days > 14);
+}
 // Export EVERY logged day (plus targets) — this is the durable backup, so it must
 // carry the whole history, not just today.
 document.getElementById('exportBtn').onclick = async ()=>{
@@ -984,6 +992,7 @@ document.getElementById('exportBtn').onclick = async ()=>{
   const blob = new Blob([JSON.stringify(payload,null,2)],{type:'application/json'});
   const url = URL.createObjectURL(blob); const a=document.createElement('a');
   a.href=url; a.download=`ledger_${ACTIVE_DATE}.json`; a.click(); URL.revokeObjectURL(url);
+  setKey('ledger_last_export', dateStr()); showLastExport();
 };
 
 // Import: merge a previously exported ledger back in (durability backstop against eviction).
@@ -1017,6 +1026,9 @@ document.getElementById('importFile').onchange = (ev)=>{
         next._id=e._id;next.at=e.at;next.eatenAt=e.eatenAt;next.loggedAt=e.loggedAt;next.updatedAt=nowIso;
         if(e.dishId)next.dishId=e.dishId;
         if(e.match)next.match=e.match;
+        // An unweighed entry keeps the adjustment it was logged with. Recomputing it at today's
+        // Settings rate rewrote every past day's calories on a restore.
+        if(!e.weighed&&+e.kcal>=0&&+e.p>=0){next.kcal=+e.kcal;next.p=+e.p;if(Array.isArray(e.flags))next.flags=e.flags.map(String);}
         return ensureEntryMeta(next,date||VIEW_DATE,i);
       }), date||VIEW_DATE);
       if (data.days && typeof data.days === 'object') {
@@ -1133,9 +1145,8 @@ document.getElementById('importFile').onchange = (ev)=>{
           saveWorkoutMeta(meta);
         }
         if (Array.isArray(data.exercises) && data.exercises.length){
-          const ids = new Set(exerciseCatalog().map(c=>c.id));
-          const add = data.exercises.filter(c=>c && c.id && c.name && !ids.has(c.id));
-          if (add.length) saveCatalog(exerciseCatalog().concat(add));
+          const cat = LedgerCore.mergeCatalogBackup(exerciseCatalog(), data.exercises);
+          if (cat.changed) saveCatalog(cat.list);
         }
       } else if (data.ledger && Array.isArray(data.ledger)) {
         // v1 single-day export.
@@ -1279,7 +1290,7 @@ if (_liftOnBoot) toast(`${isTrainingDay(ACTIVE_DATE) ? splitForDate(ACTIVE_DATE)
   { undo: ()=> showTab('today'), undoLabel: 'Today' });
 maybeShowBrief();   // one-line plan for the day, once per day
 maybeOfferEatifyGuide();
-durableMirrorSoon();
+durableMirrorSoon(); checkStorage(); showLastExport();
 if (syncConfigured()) syncNow(); else setSyncDot('off');
 }
 bootApp();

@@ -212,11 +212,32 @@ let VIEW_DATE = ACTIVE_DATE;
 // "YYYY-MM-DDT00:00:00" as LOCAL time would shift the UTC date in +offset zones and,
 // combined with +1 day, could return the SAME date — leaving the day unable to advance.
 function nextDay(ds){ const [y,m,d]=ds.split('-').map(Number); const dt=new Date(Date.UTC(y,m-1,d)); dt.setUTCDate(dt.getUTCDate()+1); return dt.toISOString().slice(0,10); }
+// Write one day's record. A full store used to fail silently here: the entry showed on screen,
+// then was gone after a reload. The failure still never throws, but it now raises a banner.
+function storeRecord(key, value){
+  try{ localStorage.setItem(key, JSON.stringify(value)); showStorageBanner(false); return true; }
+  catch(e){ showStorageBanner(true); return false; }
+}
+function storageUsed(){
+  let n = 0;
+  try{ for (let i=0; i<localStorage.length; i++){ const k = localStorage.key(i); n += k.length + (localStorage.getItem(k)||'').length; } }catch(e){}
+  return n;
+}
+let _storageWarn = false;                      // set once at boot: measuring means reading every key
+function showStorageBanner(failed){
+  const ban = document.getElementById('storageBanner');
+  if (!ban) return;
+  ban.hidden = !failed && !_storageWarn;
+  if (!ban.hidden) document.getElementById('storageBannerText').textContent = failed
+    ? 'Storage on this device is full. Your last change is NOT saved here. Export a backup in Settings.'
+    : 'Storage on this device is over 80% full. Export a backup in Settings.';
+}
+function checkStorage(){ _storageWarn = LedgerCore.storageLevel(storageUsed()).warn; showStorageBanner(false); }
 // Persistence: no-op-safe. In a real host these use localStorage; in-sandbox they may throw.
 // Keyed on VIEW_DATE so edits land on whichever day is on screen (usually the live day).
 function save(){
   ledger = ensureLedgerDay(ledger, VIEW_DATE);
-  try{ localStorage.setItem('ledger_'+VIEW_DATE, JSON.stringify(ledger)); }catch(e){}
+  storeRecord('ledger_'+VIEW_DATE, ledger);
   stampSyncMeta(VIEW_DATE); scheduleSync();    // mark this day edited now; sync (if configured) follows
   if (typeof noteProductUse === 'function') noteProductUse();
   if (typeof offerEatifyInstall === 'function') offerEatifyInstall();

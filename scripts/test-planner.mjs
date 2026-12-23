@@ -478,7 +478,7 @@ function validWeek(w, sessions, n, label) {
   bad({ priorities: ['chest', 'lats', 'sideDelts', 'biceps', 'triceps'] }, /at most four/, 'app settings: five priorities are refused');
   bad({ daysPerWeek: 6 }, /3, 4 or 5/, 'app settings: 6 days a week is refused');
   bad({ availableWeekdays: [] }, /at least one weekday/, 'app settings: no weekdays is refused');
-  bad({ availableWeekdays: ['Mon', 'Tue'] }, /at least 3/, 'app settings: two weekdays for 3+ days is refused');
+  bad({ availableWeekdays: ['Mon', 'Tue'] }, /at least 5 weekdays/, 'app settings: two weekdays for the default 5 days is refused');
   bad({ sessionMinutes: 10 }, /20 to 240/, 'app settings: a 10-minute session is refused');
   bad({ restMode: 'nap' }, /rest day is due/, 'app settings: an unknown rest mode is refused');
   ok(P.appSettings({ priorities: ['lats', '', null] }).settings.priorities.length === 1, 'app settings: blank priority slots are dropped');
@@ -825,6 +825,30 @@ function validWeek(w, sessions, n, label) {
   const tw = P.planToday({ sessions: hh, catalogue: CAT, today: add(T, 1), config: {} });
   const sd = tw.session.items.filter(it => it.muscle === 'sideDelts')[0];
   ok(!sd || /side delts last trained 2 days ago/.test(sd.reasonText), 'same muscle: the reason names the muscle\'s last session', sd && sd.reasonText);
+}
+
+// ---- 16. Replay of the real log, 23 Dec 2026 ---------------------------------------------
+{
+  const cfg = P.resolveConfig({});
+  const mk = (reps, verdict) => ({ info: { pattern: 'compound', equipment: 'barbell' }, verdict: verdict, lastRir: 0,
+    lastTop: { kg: 60, reps: reps[0], bw: false }, lastSets: reps.map(r => ({ kg: 60, reps: r })) });
+  // Range 6-10, cap 2: 7 reps to failure is one short of 6 with 2 left.
+  const near = P.prescribe(mk([7, 6], 'progressing'), cfg, 2, 3, false);
+  ok(near.kg === 60 && near.reps === 6 && near.rule !== 'LIGHTEN', 'one rep under the range holds the load', near);
+  ok(P.prescribe(mk([6, 5], 'progressing'), cfg, 2, 3, false).rule === 'LIGHTEN', 'two reps under still lightens');
+  ok(P.prescribe(mk([7, 6], 'regressing'), cfg, 2, 3, false).rule === 'LIGHTEN', 'a regressing lift still lightens');
+  ok(P.prescribe(mk([7, 6], 'progressing'), cfg, 3, 3, false).rule === 'LIGHTEN', 'a pull-back day still lightens');
+
+  // Two regressing lifts: an alarm among 4 rated lifts, noise among 19.
+  const lifts = (reg, prog) => { const o = {};
+    for (let i = 0; i < reg + prog; i++) o['l' + i] = { id: 'l' + i, name: 'L' + i, verdict: i < reg ? 'regressing' : 'progressing', lastRealDate: add(T, -3) };
+    return o; };
+  const ix = { today: T, sessions: [] };
+  const sig = (reg, prog) => RAW.fatigueSignals(ix, { lifts: lifts(reg, prog) }, cfg);
+  ok(sig(2, 2).regressingWide === true, 'regressing signal: 2 of 4 lifts counts');
+  ok(sig(3, 16).regressingWide === false, 'regressing signal: 3 of 19 lifts does not');
+  ok(sig(5, 15).regressingWide === true, 'regressing signal: 5 of 20 lifts counts');
+  ok(sig(3, 16).regressing.length === 3, 'regressing signal: the lifts themselves are still listed and avoided');
 }
 
 console.log(`planner tests: ${passed} passed, ${failed} failed`);

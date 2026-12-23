@@ -218,6 +218,7 @@ document.getElementById('mSaveBtn').onclick = ()=>{
   // (cleared day saved as {} above so sync LWW propagates it)
   meta[VIEW_DATE] = new Date().toISOString();
   saveMeasures(map, meta); scheduleSync();
+  document.querySelectorAll('#measureForm [data-draft]').forEach(inp=>{ delete inp.dataset.draft; });
   renderBodyFat(); renderMeasureLog();
   const msg = document.getElementById('mFormMsg');
   msg.hidden = false;
@@ -227,7 +228,7 @@ document.getElementById('mSaveBtn').onclick = ()=>{
   toast(n ? 'Measurements saved' : 'Measurements cleared');
 };
 document.getElementById('mClearBtn').onclick = ()=>{
-  document.querySelectorAll('#measureForm [data-mkey]').forEach(inp=> inp.value='');
+  document.querySelectorAll('#measureForm [data-mkey]').forEach(inp=>{ inp.value=''; delete inp.dataset.draft; });
   const map = measureMap(), meta = measureMeta();
   if (map[VIEW_DATE] && Object.keys(map[VIEW_DATE]).length){ map[VIEW_DATE] = {}; meta[VIEW_DATE] = new Date().toISOString();
     saveMeasures(map, meta); scheduleSync(); renderBodyFat(); renderMeasureLog(); }

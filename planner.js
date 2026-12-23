@@ -102,6 +102,7 @@
       dropoffHighCount: 2,      // lifts in the last session over the drop-off line
       regressingCount: 2,       // regressing lifts (done in the last 14 days) = a fatigue signal
       restRegressingCount: 3,   // ...this many plus a drop-off signal = rest
+      regressingShare: 0.25,    // ...and at least this share of the lifts done in those 14 days
       lowIntakeRatio: 0.85,     // yesterday's kcal below 85% of the corridor floor = low intake
       wholeBodyHigh: 45         // decayed hard sets across all muscles; above this = pull back
     },
@@ -751,7 +752,13 @@
     const regressing = Object.keys(state.lifts).map(id => state.lifts[id])
       .filter(l => l.verdict === 'regressing' && l.lastRealDate != null && dnum(index.today) - dnum(l.lastRealDate) <= 14)
       .sort((a, b) => a.id < b.id ? -1 : 1);
-    return { drops: drops, dropoffHigh: drops.length >= R.dropoffHighCount,
+    // A count alone is always on for someone who rotates many lifts: with about 19 rated lifts a
+    // fortnight, 2+ were regressing on 41 of 48 logged training days while 14 were progressing,
+    // and those days set PRs more often than the clear ones. So it also has to be a real share.
+    const rated = Object.keys(state.lifts).map(id => state.lifts[id])
+      .filter(l => l.verdict !== 'thin' && l.lastRealDate != null && dnum(index.today) - dnum(l.lastRealDate) <= 14).length;
+    const regressingWide = regressing.length >= rated * (R.regressingShare || 0);
+    return { drops: drops, dropoffHigh: drops.length >= R.dropoffHighCount, regressingWide: regressingWide,
              regressing: regressing, lastDate: last ? last.date : null };
   }
   // Recovered: the muscle's own minimum gap has passed since it was last a main target (any lift
@@ -781,7 +788,7 @@
     const wouldBe = state.consecutive + 1;
     const lowIntake = !!(inp.intake && inp.intake.kcal > 0 && inp.intake.floor > 0 && inp.intake.kcal < inp.intake.floor * R.lowIntakeRatio);
     const feelLow = inp.feel === 'low';
-    const nSignals = [sig.dropoffHigh, sig.regressing.length >= R.regressingCount, lowIntake].filter(Boolean).length;
+    const nSignals = [sig.dropoffHigh, sig.regressingWide && sig.regressing.length >= R.regressingCount, lowIntake].filter(Boolean).length;
 
     // A weekday he does not train on is never a session, whatever restMode says.
     const dayOff = cfg.availableWeekdays.indexOf(weekday(index.today)) < 0;
@@ -789,7 +796,7 @@
 
     // Rest rules
     if (feelLow && nSignals >= 2) add('LOW_FEEL_AND_FATIGUE', 'rest', { signals: nSignals });
-    if (sig.regressing.length >= R.restRegressingCount && sig.dropoffHigh) add('REGRESSING_AND_DROPOFF', 'rest', { regressing: sig.regressing.length, drops: sig.drops.length });
+    if (sig.regressingWide && sig.regressing.length >= R.restRegressingCount && sig.dropoffHigh) add('REGRESSING_AND_DROPOFF', 'rest', { regressing: sig.regressing.length, drops: sig.drops.length });
 
     // Swap rules
     const top = topPriority(state, cfg);
@@ -803,7 +810,7 @@
 
     // Pull-back rules
     if (sig.dropoffHigh) add('REP_DROPOFF', 'pull_back', { lifts: sig.drops.slice(0, 3) });
-    if (sig.regressing.length >= R.regressingCount) add('LIFTS_REGRESSING', 'pull_back', { lifts: sig.regressing.map(l => ({ id: l.id, name: l.name })) });
+    if (sig.regressingWide && sig.regressing.length >= R.regressingCount) add('LIFTS_REGRESSING', 'pull_back', { lifts: sig.regressing.map(l => ({ id: l.id, name: l.name })) });
     if (feelLow) add('FEEL_LOW', 'pull_back', {});
     if (lowIntake) add('LOW_INTAKE_YESTERDAY', 'pull_back', { kcal: Math.round(inp.intake.kcal), floor: Math.round(inp.intake.floor) });
     if (state.wholeBody != null && state.wholeBody > R.wholeBodyHigh) add('WHOLE_BODY_FATIGUE', 'pull_back', { value: state.wholeBody, limit: R.wholeBodyHigh });
@@ -975,9 +982,14 @@
     const firstAtTop = atTop.length ? (atTop.length > 1 ? Math.max(atTop[0], atTop[1]) : atTop[0]) : top.reps;
     const lastRir = l.lastRir != null ? l.lastRir : 0;
     const repsAtCap = firstAtTop + lastRir - rirCap;
+    // One rep under the range is within a session's normal gain (the HOLD branch below already
+    // asks for +1 rep), so it holds the load. Lightening there was wrong in the log: he lifted the
+    // old load or more on 98 of 112 such days. Regressing lifts and pull-back days still lighten.
+    const baseCap = isLegBlock ? cfg.rirCap.legs : cfg.rirCap[info.pattern === 'compound' ? 'compound' : 'isolation'];
+    const slack = l.verdict !== 'regressing' && rirCap <= baseCap ? 1 : 0;
     let kg = top.kg, reps, rule;
     if (minAtTop >= hi && lastRir >= Math.min(rirCap, 1) - 1 && step > 0) { kg = top.kg + step; reps = lo; rule = 'ADD_LOAD'; }
-    else if (repsAtCap < lo && step > 0 && top.kg - step > 0) { kg = top.kg - step; reps = lo; rule = 'LIGHTEN'; }
+    else if (repsAtCap < lo - slack && step > 0 && top.kg - step > 0) { kg = top.kg - step; reps = lo; rule = 'LIGHTEN'; }
     else {
       // Moving to a higher RIR than last time is the progression this week; otherwise +1 rep.
       reps = clamp(rirCap > lastRir ? repsAtCap : repsAtCap + 1, lo, hi);
@@ -1707,7 +1719,7 @@
     prEvents: prEvents, rateTable: rateTable, learnFloor: learnFloor, recoveryModel: recoveryModel,
     effectiveWindow: effectiveWindow, LIFT_BINS: LIFT_BINS, SESSION_BINS: SESSION_BINS, MUSCLE_BINS: MUSCLE_BINS,
     targetFor: targetFor, weekState: weekState, readiness: readiness, generateSession: generateSession,
-    prescribe: prescribe, planChanges: planChanges, planToday: planToday,
+    prescribe: prescribe, fatigueSignals: fatigueSignals, planChanges: planChanges, planToday: planToday,
     chooseTrainingDays: chooseTrainingDays, planWeek: planWeek, alternatives: alternatives,
     adjustVolume: adjustVolume, linkCandidates: linkCandidates, linkAlias: linkAlias, resolveCalendarName: resolveCalendarName, liftHistory: liftHistory, AUTO_LINK_MIN: AUTO_LINK_MIN, nudgeRecord: nudgeRecord, scoreNudges: scoreNudges,
     addDays: addDays, LEG_MUSCLES: LEG_MUSCLES

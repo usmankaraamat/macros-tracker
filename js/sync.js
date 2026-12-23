@@ -137,7 +137,7 @@ async function syncNow(){
         setKey('ledger_exercises_updated', remote.exUpdated);
       } catch(e){}
     }
-    migrateLocalData(); initFoods(); load(); updateDayLabel(); render();
+    migrateLocalData(); initFoods(); load(); updateDayLabel(); renderKeepingOpen();
     durableMirrorSoon();
     const state = { v:1, days: merged.days, meta: merged.meta,
       targets: {floor:FLOOR_M, ceil:CEIL_M, pCfg:P_CFG, cCap:C_CAP, fCap:F_CAP, maint:MAINT, profile:PROFILE, trendStart:TREND_START, goalTargets:GOAL_TARGETS, goalTargetDate:GOAL_TARGET_DATE, goal:GOAL, mealPlan:MEAL_PLAN, train:TRAIN, planner:PLANNER_SETTINGS, ternDefaults:TERN_DEFAULTS},

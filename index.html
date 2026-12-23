@@ -69,6 +69,10 @@
   <button type="button" class="ghost sm" id="fixDatesBannerBtn">Fix dates</button>
 </div>
 
+<div class="notice bad" id="storageBanner" role="alert" hidden>
+  <span class="grow" id="storageBannerText"></span>
+</div>
+
 <!-- ============================== SETTINGS ============================== -->
 <div class="panel" id="settingsPanel" hidden>
   <span class="panel-title">Included food tools</span>
@@ -454,7 +458,7 @@
           <button type="button" class="ghost" id="importBtn">Import backup</button>
         </div>
         <button type="button" class="danger" id="resetBtn" style="margin-top:8px">Clear this day's entries</button>
-        <div class="tactical">Data lives on this device. Export is your backup — sync is not one.</div>
+        <div class="tactical">Data lives on this device. Export is your backup — sync is not one. <span id="lastExport"></span></div>
       </div>
     </details>
   </section>

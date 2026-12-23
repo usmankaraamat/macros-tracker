@@ -643,6 +643,9 @@ input.auto-filled:focus { border-style: solid; color: var(--chalk); }
   font-size: var(--fs-2);
 }
 .icon-btn:hover { background: var(--chalk-wash); color: var(--chalk); }
+/* Small to look at, 44px tall to touch. Sideways growth stays small so neighbours keep their own taps. */
+.icon-btn, .daynav button, button.sm { position: relative; }
+.icon-btn::after, .daynav button:not(.date)::after, button.sm::after { content: ''; position: absolute; inset: -6px -3px; }
 
 /* ============================ ledger table ============================== */
 
@@ -731,8 +734,9 @@ tr.rowNew td { animation: rowSettle 0.9s ease-out; }
 .chip small { color: var(--faint); }
 .chip.on { color: var(--chalk); border-color: var(--graphite); background: var(--chalk-wash); }
 .chip:has(.chip-main) { padding-right: 5px; gap: 4px; }
+/* The negative margins stretch the tap area over the chip's own padding; the text alone is 18px tall. */
 .chip .chip-main {
-  cursor: pointer; width: auto; min-height: 0; padding: 0; border: 0; background: transparent;
+  cursor: pointer; width: auto; min-height: 0; align-self: stretch; margin: -6px 0 -6px -12px; padding: 6px 0 6px 12px; border: 0; background: transparent;
   box-shadow: none; color: inherit; font: inherit; letter-spacing: 0; text-transform: none;
 }
 .chip .chip-main:hover:not(:disabled), .chip .chip-main:active:not(:disabled) { background: transparent; color: var(--chalk); }

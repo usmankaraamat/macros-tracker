@@ -31,7 +31,7 @@ function workoutMeta(){ try{ return JSON.parse(localStorage.getItem('ledger_work
 function saveWorkoutMeta(m){ try{ localStorage.setItem('ledger_workout_meta', JSON.stringify(m)); }catch(e){} }
 function saveWorkout(w){
   w=ensureWorkoutMeta(w,w.date);
-  try{ localStorage.setItem(WK_PREFIX+w.date, JSON.stringify(w)); }catch(e){}
+  storeRecord(WK_PREFIX+w.date, w);
   const m = workoutMeta(); m[w.date] = new Date().toISOString(); saveWorkoutMeta(m);
   scheduleSync();
 }
@@ -352,7 +352,9 @@ function renderLiftPending(){
   liftStatus(errs.length
     ? `${errs.length} line${errs.length>1?'s':''} unread: ${errs.map(e=>escapeHtml(e.line)).join(' · ')}`
     : 'Check the sets below, then add them.');
-  el.innerHTML = ex.map((x,i)=>`
+  const part = (liftPending.partial || []).map(t =>
+    `<div class="lift-jump warn">⚠ Some numbers in “${escapeHtml(t)}” were skipped. Cancel, then put a comma between sets, like 60kg 8, 8, 6.</div>`).join('');
+  el.innerHTML = part + ex.map((x,i)=>`
     <div class="lift-ex">
       <div class="lift-ex-head">
         <span class="lift-ex-name">${escapeHtml(x.name)}</span>

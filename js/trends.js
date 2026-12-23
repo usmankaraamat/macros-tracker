@@ -133,6 +133,7 @@ document.getElementById('wSaveBtn').onclick = ()=>{
   const map = weightsMap(), meta = weightsMeta();
   map[VIEW_DATE] = v; meta[VIEW_DATE] = new Date().toISOString();
   saveWeights(map, meta); scheduleSync();
+  delete document.getElementById('wIn').dataset.draft;
   if (typeof invalidateBounds === 'function') invalidateBounds();
   if (typeof applyAdaptiveCorridor === 'function') applyAdaptiveCorridor();
   render();

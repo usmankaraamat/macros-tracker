@@ -353,6 +353,43 @@ group('localCandidates — roti and paratha variants');
     C.defaultSelection(C.localCandidates('roti', {}), 280, null, 'roti')==='u0', 'expected u0');
 })();
 
+// ---- Food matching, 23 Dec 2026: foods the log shows were matched wrongly ----
+group('identity, raw/cooked and whole desi dishes');
+(function(){
+  const mk = (name, kcal) => ({ name, base:{ kcal, p:1, f:1, c:1 } });
+  const bad = (name, q) => !!C.identityIssue(name, q);
+  check('egg is not creamed egg', bad('Egg, creamed', 'egg') && !bad('Egg, whole, raw', 'egg') && !bad('Egg, whole, cooked, hard-boiled', 'whole egg'), '');
+  check('egg white, yolk and fried egg keep their own records', !bad('Egg, white only, raw', 'egg white') && !bad('Egg, yolk, raw, fresh', 'egg yolk') && !bad('Egg, whole, cooked, fried', 'fried egg'), '');
+  check('fish is not fish curry', bad('Fish curry', 'fish') && !bad('Fish curry', 'fish curry'), '');
+  check('a bun is not a hamburger', bad('Hamburger, on white bun, 1 small patty', 'hamburger bun') && bad('Hamburger, on white bun, 1 small patty', 'sesame seed bun') && !bad('Roll, white, hamburger bun', 'hamburger bun'), '');
+  check('chocolate is not a waffle', bad('Waffle, chocolate', 'chocolate') && !bad('Candies, milk chocolate', 'milk chocolate'), '');
+  check('mince is not feet', bad('Chicken feet', 'chicken mince') && !bad('Chicken, ground', 'chicken mince'), '');
+  check('gram flour is besan', bad('Pigeon peas (red gram), mature seeds, raw', 'gram flour') && !bad('Chickpea flour (besan)', 'gram flour'), '');
+  check('a biscuit is a cookie, not a US biscuit', bad('Biscuit, NFS', 'digestive biscuit') && !bad('Graham crackers', 'digestive biscuit'), '');
+  check('one cheese is not another', bad('Cheese, Monterey', 'mascarpone cheese') && !bad('Cheese, cheddar', 'cheddar cheese') && !bad('Cheese, processed', 'cheese'), '');
+  check('plain yogurt is plain', bad('Yogurt, NFS', 'dahi') && !bad('Yogurt, plain, whole milk', 'dahi') && !bad('Yogurt, Greek, plain, nonfat', 'greek yogurt'), '');
+  check('breads still match breads', !bad('Bread, naan', 'naan') && !bad('Bread, chappatti or roti', 'rotis') && !bad('Bread, white', 'toast bread'), '');
+  check('a named dish needs that dish', bad('Chicken fillet, grilled', 'chicken karahi') && !bad('Curry, chicken', 'chicken salan'), '');
+  check('"ground" and "seeds" are not the food', bad('Chicken, ground', 'ground turkey') && bad('Pigeon peas (red gram), mature seeds, raw', 'cumin seeds') && !bad('Spices, cumin seed', 'cumin seeds'), '');
+  // Raw versus cooked.
+  check('raw mince refused for cooked and unknown', !!C.prepIssue('Chicken, ground, raw', 'ground chicken', {state:'cooked'}) && !!C.prepIssue('Beef, ground, raw', 'beef', {}), '');
+  check('raw mince accepted when raw', !C.prepIssue('Chicken, ground, raw', 'ground chicken', {state:'raw'}) && !C.prepIssue('Beef, ground, raw', 'raw beef mince', {}), '');
+  check('cooked record refused for a raw weight', !!C.prepIssue('Beef, ground, cooked', 'beef', {state:'raw'}), '');
+  check('"from raw" is a cooked record', !C.prepIssue('Chicken thigh, baked, broiled, or roasted, skin eaten, from raw', 'chicken thigh', {state:'cooked'}), '');
+  check('vegetables and eggs are not state-checked', !C.prepIssue('Carrots, raw', 'carrot', {state:'cooked'}) && !C.prepIssue('Egg, whole, raw', 'egg', {state:'cooked'}), '');
+  check('defaultSelection skips the raw record', C.defaultSelection([mk('Chicken, ground, raw',143), mk('Chicken, ground',201)], 170, null, 'ground chicken', {state:'cooked'})==='u1', '');
+  check('rankFoods puts the cooked record first', C.rankFoods([mk('Chicken, ground, raw',143), mk('Chicken, ground',201)], 'ground chicken', 170, {state:'cooked'})[0].name==='Chicken, ground', '');
+  check('"cooked lentils" marked dry still asks for cooked', C.aliasQuery('cooked lentils', {state:'dry'}).indexOf('cooked')>0 && C.aliasQuery('lentils', {state:'dry'})==='Lentils, raw', '');
+  // Whole dishes.
+  const first = (q, prep) => (C.localCandidates(q, prep)[0] || {}).id;
+  check('whole dishes have local records', first('chicken biryani')==='pkfct:13' && first('haleem')==='pkfct:10' && first('kheer')==='pkfct:16' && first('beef pulao')==='pkfct:6' && first('pulao')==='cofid:11-968', '');
+  check('parts of a dish do not', !first('biryani rice') && !first('pulao rice') && !first('chicken curry sauce') && !first('veg biryani'), '');
+  check('dishes are not pinned to chicken breast', !C.foodPin('chicken biryani') && !C.foodPin('chicken karahi') && !C.foodPin('chicken keema') && !!C.foodPin('grilled chicken'), '');
+  const off = Object.values(C.LOCAL_FOODS).filter(x => { const b=x.base, k=4*b.p+9*b.f+4*b.c; return Math.abs(b.kcal-k)/b.kcal > 0.15; });
+  check('local records agree with 4/4/9 within 15%', off.length===0, off.map(x=>x.name).join('; '));
+  check('every local record passes its own identity check', ['haleem','kheer','zarda','raita','biryani','pulao','fried fish','pakora','sweet lassi','chicken salan','aloo gosht','sooji halwa'].every(q => C.localCandidates(q).length && !C.identityIssue(C.localCandidates(q)[0].name, q)), '');
+})();
+
 // ---- Pinned USDA entries: chicken always resolves to the cooked breast ----
 group('foodPin / applyPin — chicken pins to cooked breast, other cuts do not');
 (function(){
@@ -1375,6 +1412,12 @@ group('parseWorkout — the grammar');
   check('trailing RIR is captured, not read as a set',
         fp.rir === 3 && fp.sets.length === 1 && fp.sets[0].reps === 25, JSON.stringify(fp.sets)+' rir '+fp.rir);
   const fp2 = P('bicep curl 20kg 12 reps 2 rir').exercises[0];
+  const fp3 = P('bench 60kg 8, 8, 6 rir 2').exercises[0];
+  check('"6 rir 2" is 6 reps at RIR 2, as the logger placeholder shows', fp3.rir === 2 && fp3.sets.map(s => s.reps).join() === '8,8,6',
+        JSON.stringify(fp3.sets)+' rir '+fp3.rir);
+  const fp4 = P('bench 2 rir 60kg 8, 7').exercises[0];
+  check('"2 rir 60kg" still reads the load as a load', fp4.rir === 2 && fp4.sets.map(s => s.kg + 'x' + s.reps).join() === '60x8,60x7',
+        JSON.stringify(fp4.sets)+' rir '+fp4.rir);
   check('"2 rir" reads the same way', fp2.rir === 2 && fp2.sets.length === 1 && fp2.sets[0].reps === 12,
         JSON.stringify(fp2.sets)+' rir '+fp2.rir);
 
@@ -2083,6 +2126,40 @@ group('mealRows — repeated time-of-day labels, estimate threshold');
 
 
 // ---- future-date lock & sync-safe date shift / gap collapse ----
+group('parseWorkout — says when numbers were skipped');
+(() => {
+  const P = t => C.parseWorkout(t, []);
+  check('spaces instead of commas are flagged', P('bench 60kg 8 8 6').partial.length === 1);
+  check('a load and three counts without a unit are flagged', P('bench 60 8 8 6').partial.length === 1);
+  check('commas read every set and are not flagged', P('bench 60kg 8, 8, 6').partial.length === 0 && P('bench 60kg 8, 8, 6').exercises[0].sets.length === 3);
+  check('ordinary lines are not flagged', P('bench 60kg 8\nbench 60 8\nbench 60x8x3\nbench 60kg 3x8\nset 1 bench 60kg 8 reps').partial.length === 0);
+})();
+
+group('storageLevel — warn before the store is full');
+(() => {
+  check('47% full is quiet', C.storageLevel(2472583).warn === false);
+  check('just under 80% is quiet', C.storageLevel(4194303).warn === false);
+  check('80% warns', C.storageLevel(4194304).warn === true);
+  check('the cap is 100%', C.storageLevel(5242880).pct === 1);
+  check('missing input reads as empty', C.storageLevel(undefined).pct === 0);
+})();
+
+group('mergeCatalogBackup — a restore keeps edits made to built-in lifts');
+(() => {
+  const seeds = C.SEED_EXERCISES, s0 = seeds[0], s1 = seeds[1];
+  const tagged = Object.assign({}, s0, { muscles: { chest: 1 }, pattern: 'compound' });
+  const mine = Object.assign({}, s1, { muscles: { lats: 1 } });
+  const extra = { id: 'my-lift', name: 'My lift', aliases: [] };
+  const clean = C.mergeCatalogBackup(seeds.slice(), [tagged, extra, null, { id: 'x' }]);
+  check('an untouched seed takes the backup record', clean.list[0].muscles && clean.list[0].muscles.chest === 1);
+  check('a lift only in the backup is added once', clean.list.filter(c => c.id === 'my-lift').length === 1);
+  check('nothing else is added', clean.list.length === seeds.length + 1 && clean.changed === 2, String(clean.changed));
+  const local = C.mergeCatalogBackup([s0, mine], [Object.assign({}, s1, { muscles: { chest: 1 } })]);
+  check('a locally edited lift wins', local.list[1].muscles.lats === 1 && local.changed === 0);
+  check('the seed list itself is not changed', !seeds[0].muscles || seeds[0] === s0);
+  check('an empty backup changes nothing', C.mergeCatalogBackup([s0], []).changed === 0);
+})();
+
 group('canCloseDay — future-date lock');
 (function(){
   const t = C.canCloseDay('2026-12-21', '2026-12-21');

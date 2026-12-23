@@ -453,10 +453,44 @@ async function editEntryGrams(i){
 }
 
 // ---- render dispatch -------------------------------------------------------
+// Typed-but-unsaved text in the Logs forms and the set editor. A re-render rebuilds those fields
+// from storage, and a background sync re-renders by itself, so tape readings vanished half-way
+// through a set. Anything typed is marked, carried across a render of the same day, then restored.
+const DRAFT_FIELDS = '#wIn, #measureForm input, #liftSession .lift-edit-in';
+let _draftDay = null;
+document.addEventListener('input', ev=>{
+  if (ev.target.matches && ev.target.matches(DRAFT_FIELDS)) ev.target.dataset.draft = '1';
+});
+function clearDrafts(){ document.querySelectorAll('[data-draft]').forEach(el=>{ delete el.dataset.draft; }); }
+function takeDrafts(){
+  if (_draftDay !== VIEW_DATE) clearDrafts();
+  _draftDay = VIEW_DATE;
+  const a = document.activeElement, focused = a && a.id && a.matches(DRAFT_FIELDS) ? a.id : null;
+  let caret = null;
+  if (focused) try { caret = a.selectionStart; } catch(e){}
+  return { focused, caret, fields: Array.from(document.querySelectorAll('[data-draft]')).map(el=>({ id: el.id, value: el.value })) };
+}
+function putDrafts(d){
+  d.fields.forEach(f=>{ const el = document.getElementById(f.id); if (el){ el.value = f.value; el.dataset.draft = '1'; } });
+  const el = d.focused && document.getElementById(d.focused);
+  if (!el || el === document.activeElement || !el.offsetParent) return;
+  el.focus({ preventScroll: true });
+  if (d.caret != null) try { el.setSelectionRange(d.caret, d.caret); } catch(e){}
+}
+// A sync the user did not ask for must not fold up the meal or lift card being read.
+function renderKeepingOpen(){
+  const all = ()=> Array.from(document.querySelectorAll(`#${TABS[ACTIVE_TAB]} details`));
+  const was = all().map(d => d.open);
+  render();
+  const now = all();
+  if (now.length === was.length) now.forEach((d, i)=>{ if (was[i] && !d.open) d.open = true; });
+}
+
 // Only the visible tab is rendered. The old render() rebuilt all four tabs on
 // every keystroke, including the heatmap and the ternary plot; switching tabs
 // re-renders, so nothing can go stale.
 function render(){
+  const drafts = takeDrafts();
   invalidateBounds();        // history-wide corridor cache: one rebuild per render, not per day
   applyAdaptiveCorridor();   // set the effective corridor before anything reads FLOOR/CEIL
   computePTarget();          // resolve % protein against the current floor
@@ -473,6 +507,7 @@ function render(){
   else if (ACTIVE_TAB === 'plan')   renderPlanTab();
   else if (ACTIVE_TAB === 'lift')   renderLift();
   else if (ACTIVE_TAB === 'trends') renderTrendsTab();
+  putDrafts(drafts);
 }
 
 // The collapsed "More detail" row says what is inside it, and flags supplements still to take
