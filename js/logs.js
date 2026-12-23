@@ -188,6 +188,39 @@ function renderLogsDate(){
   note.hidden = VIEW_DATE === ACTIVE_DATE || (pastBan && !pastBan.hidden);
   note.innerHTML = note.hidden ? '' : `Logging to <b>${prettyDate(VIEW_DATE)}</b> — use the date arrows in the header to return to today.`;
 }
+// The weigh-in card answers its own question: where this week sits against last week, with the
+// last month drawn under it, so logging a weight doesn't need a second trip to Trends.
+function renderWeighIn(){
+  const s = LedgerCore.weighInSummary(weightSeries(), VIEW_DATE), el = document.getElementById('wRead');
+  const btn = document.getElementById('wSaveBtn');
+  document.getElementById('wIn').placeholder = s && s.last ? s.last.kg : '';
+  btn.textContent = s && s.today ? 'Update weight' : 'Log weight';
+  btn.classList.toggle('ghost', !!(s && s.today));
+  if (!s){ el.innerHTML = '<div class="empty">Your trend starts with the first weigh-in.</div>'; return; }
+  const lines = [];
+  if (s.change != null) lines.push(`<b>${s.avg.toFixed(1)} kg</b> average this week, ${Math.abs(s.change) < 0.05 ? 'level with last week'
+    : `${s.change > 0 ? 'up' : 'down'} ${Math.abs(s.change).toFixed(1)} on last week`}.`);
+  else if (s.n >= 2) lines.push(`<b>${s.avg.toFixed(1)} kg</b> average over ${s.n} weigh-ins this week.`);
+  else if (s.n) lines.push('One more weigh-in this week gives you an average.');
+  if (s.last) lines.push(`Last time: ${s.last.kg} kg, ${prettyDate(s.last.date)}.`);
+  el.innerHTML = weighSpark(s.recent) + `<p class="wi-read">${lines.join(' ')}</p>`;
+}
+function weighSpark(pts){
+  if (pts.length < 3) return '';
+  const W = 320, H = 64, t0 = Date.parse(pts[0].date), span = Math.max(1, Date.parse(pts[pts.length-1].date) - t0);
+  const lo = Math.min(...pts.map(p=>p.kg)), hi = Math.max(...pts.map(p=>p.kg)), r = Math.max(0.6, hi - lo);
+  const xy = pts.map(p=> [6 + (W-12)*(Date.parse(p.date)-t0)/span, 8 + (H-16)*(1-(p.kg-(lo+hi)/2+r/2)/r)].map(v=>v.toFixed(1)));
+  const end = xy[xy.length-1];
+  return `<svg class="wi-spark" viewBox="0 0 ${W} ${H}" role="img" aria-label="Last 30 days, ${lo} to ${hi} kg"><polyline points="${xy.map(p=>p.join(',')).join(' ')}"/>`
+    + xy.map(p=>`<circle cx="${p[0]}" cy="${p[1]}" r="2"/>`).join('') + `<circle class="end" cx="${end[0]}" cy="${end[1]}" r="4.5"/></svg>`;
+}
+function stepWeight(d){
+  const inp = document.getElementById('wIn'), from = parseFloat(inp.value) || +inp.placeholder;
+  if (!(from > 0)){ inp.focus(); return; }
+  inp.value = (Math.round((from + d) * 10) / 10).toFixed(1); inp.dataset.draft = '1'; haptic();
+}
+document.getElementById('wMinus').onclick = ()=> stepWeight(-0.1);
+document.getElementById('wPlus').onclick = ()=> stepWeight(0.1);
 function renderLogsTab(){
   renderLogsDate();
   const wIn = document.getElementById('wIn');
@@ -195,6 +228,7 @@ function renderLogsTab(){
     const wv = weightsMap()[VIEW_DATE];
     wIn.value = (+wv > 0) ? wv : '';
   }
+  renderWeighIn();
   renderSupps();          // the daily dose strip, moved here from Plan
   renderMeasureForm();
   renderBodyFat();

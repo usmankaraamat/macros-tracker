@@ -229,6 +229,96 @@
       .map(k => Object.assign({ count: count[k] }, last[k]));
   }
 
+  // ---- Past meals, ready to log again ----------------------------------------
+  // One tap of "log" is one unit: everything it added together, plus each dish or food inside it.
+  // days = [{date, ledger}] in any order. Returns [{name, kind, items, said, seen:[{date, min}]}],
+  // items being the latest serving, so the amounts offered are the last ones eaten. An ingredient
+  // nobody eats alone (oil, sugar, onions) is never a unit of its own.
+  const NOT_A_MEAL = /\b(oil|sugar|salt|ghee|spices?|masala|onions?|garlic|ginger|tomato(es)?|butter)\b/;
+  const nameKey = items => Array.from(new Set(items.map(e => normMealText(e.name)))).sort().join('|');
+  function mealUnits(days, opts) {
+    const o = opts || {}, tz = o.tzOffsetMin == null ? 300 : +o.tzOffsetMin, units = {};
+    const add = (name, kind, items, date, min) => {
+      const k = nameKey(items);
+      const u = units[k] || (units[k] = { key: k, name, kind, items, words: {}, seen: [] });
+      u.seen.push({ date, min });
+      items.forEach(e => { if (e.match && e.match.said) u.words[normMealText(e.match.said)] = 1; });
+    };
+    const recent = (days || []).slice().sort((a, b) => a.date < b.date ? 1 : -1).slice(0, o.maxDays || 180);
+    // Name a food the way it was last typed: "roti", not "Chapati, made without fat".
+    const said = {};
+    recent.forEach(d => (d.ledger || []).forEach(e => {
+      const k = e && normMealText(e.name), s = e && e.match && String(e.match.said || '').trim();
+      if (s && !said[k]) said[k] = s.charAt(0).toUpperCase() + s.slice(1);
+    }));
+    const foodName = e => said[normMealText(e.name)] || shortFoodName(e.name);
+    recent.forEach(d => {
+      const taps = [];
+      let prev = null;
+      (d.ledger || []).forEach(e => {
+        if (!e || !e.name || e.source === 'import' || !(+e.grams > 0)) return;
+        const t = Date.parse(e.loggedAt || e.at || '');
+        if (taps.length && Number.isFinite(t) && prev != null && Math.abs(t - prev) <= 10000) taps[taps.length - 1].push(e);
+        else taps.push([e]);
+        prev = Number.isFinite(t) ? t : null;
+      });
+      taps.forEach(items => {
+        const t = Date.parse(items[0].loggedAt || items[0].at || '');
+        const min = Number.isFinite(t) ? (((Math.floor(t / 60000) + tz) % 1440) + 1440) % 1440 : null;
+        const dishes = {}, parts = [];
+        items.forEach(e => {
+          const p = normMealText(e.partOf);
+          if (!p) { parts.push({ name: foodName(e), kind: 'food', items: [e] }); return; }
+          if (!dishes[p]) parts.push(dishes[p] = { name: String(e.partOf).trim(), kind: 'dish', items: [] });
+          dishes[p].items.push(e);
+        });
+        if (parts.length > 1) {
+          const main = parts.filter(p => p.kind === 'dish' || !NOT_A_MEAL.test(normMealText(p.name)));
+          const label = (main.length ? main : parts).map(p => p.name);
+          add(label.slice(0, 3).join(', ') + (label.length > 3 ? ` +${label.length - 3}` : ''), 'dish', items, d.date, min);
+        }
+        parts.forEach(p => {
+          if (p.kind === 'food' && NOT_A_MEAL.test(normMealText(p.items[0].name))) return;
+          add(p.name, p.kind, p.items, d.date, min);
+        });
+      });
+    });
+    return Object.keys(units).map(k => units[k]);
+  }
+  // The likeliest units first: eaten often, lately, and around this time of day; one already
+  // logged today drops back. With a query, every typed word must start a word of the unit's name,
+  // its foods, or what was originally typed for it ("roti" finds "Chapati, made without fat").
+  // The weights were fitted on one half of a real log and checked on the other (Dec 2026).
+  function rankMeals(units, o) {
+    const words = normMealText(o.query).split(' ').filter(w => w && !/^\d+$/.test(w));
+    const day = Date.parse(o.date);
+    const hit = u => {
+      if (!words.length) return 1;
+      const starts = text => { const ts = normMealText(text).split(' '); return words.every(w => ts.some(t => t.startsWith(w))); };
+      if (starts(u.name)) return 3;
+      return starts(Object.keys(u.words).join(' ')) ? 2 : starts(u.items.map(e => e.name).join(' ')) ? 1 : 0;
+    };
+    return (units || []).map(u => {
+      let score = 0, today = false;
+      u.seen.forEach(s => {
+        const age = (day - Date.parse(s.date)) / 86400000;
+        if (age < 0) return;
+        if (age === 0) today = true;
+        let near = 0.3;
+        if (s.min != null && o.minutes != null) {
+          const gap = Math.abs(s.min - o.minutes), h = Math.min(gap, 1440 - gap) / 60;
+          near = 0.1 + 0.9 * Math.exp(-Math.pow(h / 1.5, 2));
+        }
+        score += Math.exp(-age / 14) * near;
+      });
+      return { u, h: hit(u), score: score * (today ? 0.4 : 1) };
+    }).filter(x => x.h && (words.length || x.score > 0))
+      .sort((a, b) => b.h - a.h || b.score - a.score || b.u.seen.length - a.u.seen.length)
+      // Two database records typed as the same word look like one food twice: keep the likelier.
+      .filter((x, i, all) => all.findIndex(y => normMealText(y.u.name) === normMealText(x.u.name)) === i)
+      .slice(0, o.limit > 0 ? o.limit : 6).map(x => x.u);
+  }
+
   // ---- Meals: a day's entries, grouped the way you actually ate ---------------
   // The ledger is one row per ingredient, which is right for the arithmetic and tiring to
   // read: a 21-entry day is really five or six sittings. A MEAL is a run of consecutive
@@ -3126,6 +3216,29 @@
     if (typeof str !== 'string' || !/^\d{4}-\d{2}-\d{2}/.test(str)) return str;
     return addDaysISO(str.slice(0, 10), -deltaDays) + str.slice(10);
   }
+  // The plate step for one lift: the smallest gap between loads actually used for it, so a cable
+  // stack that moves in 5s steps by 5. 2.5 kg until there is something to go on.
+  function loadStep(loads) {
+    const xs = Array.from(new Set((loads || []).map(x => Math.round(+x * 100) / 100).filter(x => x > 0))).sort((a, b) => a - b);
+    let gap = Infinity;
+    for (let i = 1; i < xs.length; i++) gap = Math.min(gap, xs[i] - xs[i - 1]);
+    return xs.length >= 3 && gap >= 1 && gap <= 5 ? gap : 2.5;
+  }
+  // The weigh-in card's reading. series = [{date, kg}] oldest first; one number a day is mostly
+  // water, so the comparison is this week's average against the week before.
+  function weighInSummary(series, date) {
+    const past = (series || []).filter(p => p.date <= date && +p.kg > 0);
+    if (!past.length) return null;
+    const at = p => (Date.parse(date) - Date.parse(p.date)) / 86400000;
+    const mean = xs => xs.length ? xs.reduce((a, p) => a + p.kg, 0) / xs.length : null;
+    const wk = past.filter(p => at(p) < 7), before = past.filter(p => at(p) >= 7 && at(p) < 14);
+    const before1 = past.filter(p => p.date < date);
+    const avg = mean(wk), prevAvg = mean(before);
+    return { last: before1.length ? before1[before1.length - 1] : null, today: past[past.length - 1].date === date ? past[past.length - 1].kg : null,
+             avg, n: wk.length, prevAvg, change: wk.length >= 2 && before.length >= 2 ? avg - prevAvg : null,
+             recent: past.filter(p => at(p) < 30) };
+  }
+
   // How full the browser's store is. Chromium allows 5,242,880 characters of keys plus values
   // per site (measured, Edge, Dec 2026). Past the cap every write fails, so say so well before it.
   const STORAGE_CAP_CHARS = 5242880, STORAGE_WARN_AT = 0.8;
@@ -3502,7 +3615,7 @@
 
   return {
     addDaysISO, daysBetween, storageLevel, mergeCatalogBackup, canCloseDay, dayHasUserData, dayRecordCounts, detectDateShift, buildShiftPlan, buildCompactPlan, applyDateShift,
-    nutrientsFrom, resolvePTarget, capGrams, computeEntry, mineRepeats, gaugeGeometry, gaugeFrac, gaugePoint, gaugeArc, gaugePaceTick, GAUGE_HEADROOM, groupMeals, mealRows, mealTimeLabel, shortFoodName, MEAL_GAP_MIN, macrosComplete,
+    nutrientsFrom, resolvePTarget, capGrams, computeEntry, mineRepeats, mealUnits, rankMeals, loadStep, weighInSummary, gaugeGeometry, gaugeFrac, gaugePoint, gaugeArc, gaugePaceTick, GAUGE_HEADROOM, groupMeals, mealRows, mealTimeLabel, shortFoodName, MEAL_GAP_MIN, macrosComplete,
     corridorDrift, DRIFT_MIN_DAYS, singularise,
     completeMacros, macroKcal, KCAL_PER_G,
     solveFridge, budgetCombos, scoreFood, rankFoods, defaultSelection, proteinFix, weightTrend, robustWeightTrend,

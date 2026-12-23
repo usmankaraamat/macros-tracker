@@ -175,8 +175,9 @@ into **meals** (`LedgerCore.mealRows`: consecutive entries eaten within 30 minut
 the previous one), one collapsed `<details>` row per meal that opens to its ingredients
 with the same edit/remove actions as before; the row's name is the dish, a saved usual,
 or the time of day. Grams per kg, the fat notes, the micronutrient panel and today's
-supplements sit in a collapsed "More detail" block, then one-tap "repeat" chips mined from
-past *meals* (not ingredients).
+supplements sit in a collapsed "More detail" block. Above the composer, `#suggestRow` offers past
+meals (`LedgerCore.mealUnits` / `rankMeals`): by time of day while the box is empty, by what is typed
+otherwise. A tap opens the weigh sheet; no AI call.
 The **Offline meals** sheet indexes every distinct meal already present in the
 local ledger history, sorted by frequency. It does not duplicate those meals in
 Supabase or localStorage. Saved usuals are the pinned subset and sync through the
@@ -205,7 +206,7 @@ gap-closing meal combinations to hit the remaining budget, and a **ternary meal
 engineer**: an interactive equilateral-triangle widget for balancing three foods
 against a calorie target with a protein-floor "green zone" overlay.
 
-**Lift** — three underlined tabs: **Log today** (the planner's readiness strip and card, logger, rest timer, "last time" preview,
+**Lift** — three underlined tabs: **Log today** (the planner's readiness strip and card, one-tap set logger on each card (`liftQuick`), typed logger, pinned rest timer, "last time" preview,
 the calendar plan and one card per exercise with its set chips), **History** (progression
 trends, past sessions) and **Catalogue** (aliases, muscle maps, AI categorisation). The
 chosen tab is a variable in `lift.js`, so a re-render never changes it.

@@ -851,5 +851,109 @@ function validWeek(w, sessions, n, label) {
   ok(sig(3, 16).regressing.length === 3, 'regressing signal: the lifts themselves are still listed and avoided');
 }
 
+// ---- 17. Trains to failure, legs once a week, lifts he actually picks (23 Dec 2026) --------
+{
+  const cfgF = P.resolveConfig({});
+  const plan = (sessions, o) => P.planToday(Object.assign({ sessions, catalogue: CAT, today: T }, o || {}));
+  const zero = history(T, { rir: 0 }), two = history(T, { rir: 2 });
+  const styleOf = ss => RAW.failureStyle(RAW.buildIndex(ss, CAT, T), cfgF);
+
+  // Detection.
+  ok(styleOf(zero).on && styleOf(zero).share === 1, 'failure: every lift at 0 turns it on', styleOf(zero));
+  ok(!styleOf(two).on && !styleOf(history(T, { rir: 1 })).on, 'failure: 1 or 2 in reserve leaves it off');
+  ok(!styleOf(zero.slice(0, 2)).on, 'failure: two sessions are not enough to call it');
+  ok(!styleOf(zero.map(s => Object.assign({}, s, { exercises: s.exercises.map(x => Object.assign({}, x, { rir: null })) }))).on, 'failure: no RIR recorded, never on');
+  ok(!styleOf(zero.map(s => Object.assign({}, s, { deload: true }))).on && !styleOf(zero.map(s => Object.assign({}, s, { planned: true }))).on, 'failure: deload and planned sessions do not count');
+  const mixed = share => { let k = 0; return zero.map(s => Object.assign({}, s, { exercises: s.exercises.map(x => Object.assign({}, x, { rir: (k++ % 10) < share * 10 ? 0 : 2 })) })); };
+  ok(!styleOf(mixed(0.6)).on, 'failure: 60% at 0 does not turn it on', styleOf(mixed(0.6)));
+  ok(styleOf(mixed(0.9)).on, 'failure: 90% at 0 does');
+  // Hysteresis: on, then a stretch at 60%, stays on; a stretch at 2 turns it off.
+  const later = (ss, n, f) => ss.map((s, i) => i < ss.length - n ? s : Object.assign({}, s, { exercises: s.exercises.map((x, j) => Object.assign({}, x, { rir: f(j) })) }));
+  ok(styleOf(later(zero, 7, j => j % 5 < 3 ? 0 : 1)).on, 'failure: a stretch at 60% does not turn it off');
+  ok(!styleOf(later(zero, 8, () => 2)).on, 'failure: a stretch with reps left turns it off');
+
+  // Wording and targets for the whole session.
+  const pf = plan(zero), pr = plan(two);
+  ok(pf.session.failure === true && pr.session.failure === false, 'failure: the session says which style it was written for');
+  ok(pf.session.items.length > 0 && pf.session.items.every(it => !/stop \d/.test(it.prescription.text)), 'failure: no "stop N short" anywhere', pf.session.items.map(i => i.prescription.text));
+  ok(pf.session.items.filter(it => !it.block).every(it => /to failure$/.test(it.prescription.text) && it.prescription.rirCap === 0 && it.sets <= 3), 'failure: upper lifts read "to failure", at most 3 sets', pf.session.items.map(i => i.prescription.text));
+  ok(pf.session.items.every(it => it.notes.every(n => !/^stop /.test(n))), 'failure: the notes never order a stop');
+  ok(pr.session.items.every(it => /stop \d short$/.test(it.prescription.text) && !it.prescription.failureStyle), 'reserve: wording unchanged', pr.session.items.map(i => i.prescription.text));
+
+  // The prescription itself. Barbell compound, range 6-10, step 2.5.
+  const L = (reps, o) => Object.assign({ info: { id: 'x', name: 'Bench press', primary: 'chest', pattern: 'compound', equipment: 'barbell' }, verdict: 'progressing', lastRir: 0,
+    lastTop: { kg: 80, reps: reps[0], bw: false, date: T }, lastSets: reps.map(r => ({ kg: 80, reps: r })) }, o || {});
+  const rx = (l, cap) => P.prescribe(l, cfgF, cap || 0, 3, false, true);
+  const a = rx(L([7, 6, 5]));
+  ok(a.kg === 80 && a.reps === 8 && a.toFailure && a.text === '3 × 8 at 80kg, to failure', 'failure: one more rep than last time', a);
+  const b = rx(L([10, 7, 5]));
+  ok(b.rule === 'ADD_LOAD' && b.kg === 82.5 && b.reps === 9, 'failure: a true max of 10 adds load though later sets fell, with the reps that max predicts', b);
+  ok(P.prescribe(L([10, 7, 5]), cfgF, 2, 3, false).rule !== 'ADD_LOAD', 'reserve: the same sets still do not add load');
+  ok(rx(L([5, 4, 3])).rule !== 'LIGHTEN' && rx(L([2, 2])).rule === 'LIGHTEN', 'failure: lighter only when far under the range');
+  ok(rx(L([10, 7], { verdict: 'regressing' })).kg === 80, 'failure: a regressing lift does not add load');
+  const c = rx(L([6, 6], { lastRir: 2 }));
+  ok(c.trueMax === 8 && c.reps === 8, 'failure: reps he left last time count towards the max', c);
+  ok(rx(L([7, 6]), 1).text === '3 × 7 at 80kg, ideally 1 left', 'failure: a reserve is a suggestion', rx(L([7, 6]), 1).text);
+  ok(/fail at around 6/.test(rx(L([7], { lastTop: null })).text), 'failure: a new lift asks for a load he fails at');
+  const bw = rx(L([12], { info: { pattern: 'compound', equipment: 'bodyweight' }, lastTop: { kg: 0, reps: 12, bw: true, date: T }, lastSets: [{ kg: 0, reps: 12, bw: true }] }));
+  ok(bw.reps === 13 && /at bw, to failure/.test(bw.text), 'failure: bodyweight goes for one more rep', bw);
+
+  // Safety: leg extension keeps 2 and loaded lower lifts keep a suggestion; pull-back drops a set.
+  const swapF = P.swapItem(Object.assign({}, pf.session.items[0], { block: 'legs', pattern: 'isolation' }), 'leg-extension', { state: pf.state, index: pf.index, config: cfgF, model: pf.model, readiness: pf.readiness });
+  ok(swapF.prescription.rirCap === 2 && /ideally 2 left/.test(swapF.prescription.text) && swapF.notes.some(n => /knee/.test(n)), 'failure: leg extension still suggests 2 left', swapF.prescription.text);
+  const rdl = P.swapItem(Object.assign({}, pf.session.items[0], { block: 'legs', pattern: 'compound' }), 'romanian-deadlift', { state: pf.state, index: pf.index, config: cfgF, model: pf.model, readiness: pf.readiness });
+  ok(rdl.prescription.rirCap === 2 && !/failure/.test(rdl.prescription.text), 'failure: a deadlift is never sent to failure', rdl.prescription.text);
+  const low = plan(zero, { readinessInput: { feel: 'low', planned: ['bench-press'] } });
+  ok(low.readiness.modifiers.setsDelta === -1 && low.session.items.every(it => it.prescription.rirCap >= 1 && it.sets <= 2 && !/stop \d/.test(it.prescription.text)), 'failure: a pull-back day takes a set off and suggests a rep left', low.session.items.map(i => i.prescription.text));
+  const lowR = plan(zero, { readinessInput: { feel: 'low' } }).readiness;
+  ok(lowR.answer !== 'pull_back' || /One set fewer/.test(lowR.sentence), 'failure: the pull-back sentence says one set fewer', lowR.sentence);
+  ok(low.changes.some(x => x.kind === 'cap' && /one set fewer/.test(x.text)), 'failure: the change list says the same', low.changes);
+  ok(plan(two, { readinessInput: { feel: 'low' } }).readiness.modifiers.setsDelta === 0, 'reserve: a pull-back day keeps its sets');
+  // Reps falling 40% set to set is normal at failure and a signal otherwise.
+  const steep = rir => { const h = history(T, { rir }); h.push(sess(add(T, -1), ['bench-press', 'lat-pulldown', 'face-pull'], { rir, reps: [10, 8, 6] })); return RAW.fatigueSignals(RAW.buildIndex(h, CAT, T), RAW.weekState(RAW.buildIndex(h, CAT, T), cfgF, null), cfgF); };
+  ok(!steep(0).dropoffHigh && steep(2).dropoffHigh, 'failure: a 40% rep drop is not a fatigue signal, with reps in reserve it is');
+  const fat = ss => plan(ss).state.muscles.chest.fatigue;
+  ok(fat(zero) > fat(two), 'failure: the same sets leave more fatigue');
+
+  // Legs once a week: offered for two sessions per 7 days once due, no growing debt.
+  const upper = [A, B, Cc].map(x => x.slice());
+  const legsAgo = (n, trainedDays) => history(add(T, -n), {}).concat([sess(add(T, -n), ['leg-press', 'leg-curl'])],
+    trainedDays.map((k, i) => sess(add(T, -k), upper[i % 3]))).sort((x, y) => x.date < y.date ? -1 : 1);
+  const leg = (ss, freq) => plan(ss, { config: { lowerFrequency: freq || 'weekly' } });
+  const l5 = leg(legsAgo(5, [3])), l8 = leg(legsAgo(8, [5, 3])), l9 = leg(legsAgo(9, [5, 1])), l10 = leg(legsAgo(10, [5, 2, 1])), l14 = leg(legsAgo(14, [12, 9, 5, 3]));
+  ok(!l5.session.legBlock && l5.session.lowerOffer.status === 'notDue' && l5.session.lowerOffer.next === add(T, 2), 'weekly legs: 5 days ago, not due', l5.session.lowerOffer);
+  ok(l8.session.legBlock && l8.session.lowerOffer.status === 'due', 'weekly legs: 8 days ago and not offered yet, offered today', l8.session.lowerOffer);
+  ok(l9.session.legBlock && l9.session.lowerOffer.status === 'due', 'weekly legs: passed over once, still offered next session', l9.session.lowerOffer);
+  ok(!l10.session.legBlock && l10.session.lowerOffer.status === 'passed' && l10.session.lowerOffer.next === add(T, 4), 'weekly legs: passed over twice, so no repeat until next week', l10.session.lowerOffer);
+  ok(l14.session.legBlock, 'weekly legs: two weeks on, offered again', l14.session.lowerOffer);
+  ok(l8.session.items.filter(i => i.block === 'legs' && i.pattern === 'compound').length === 1, 'weekly legs: one lower compound');
+  const wk = P.planWeek({ sessions: legsAgo(8, [5, 3]), catalogue: CAT, today: T, daysPerWeek: 5, config: { lowerFrequency: 'weekly' } });
+  ok(wk.legBlocks === 1, 'weekly legs: exactly one leg session in the week plan', wk.legBlocks);
+  ok([l8, l9, l14].every(p => p.state.muscles.quads.target.aim === 3 && p.state.muscles.quads.deficit <= 3), 'weekly legs: the shortfall never grows past one week');
+  const legRow = p => P.daysSinceRows(p.state, P.resolveConfig({ lowerFrequency: 'weekly' })).find(r => r.label === 'Legs');
+  ok(legRow(l9).tone === 'ok' && legRow(l9).behind === 0 && legRow(l14).behind === 0, 'weekly legs: up to 14 days reads as on plan', [legRow(l9), legRow(l14)]);
+  ok(!l9.readiness.facts.some(f => /of 2 bone/.test(f.label)), 'weekly legs: no daily "0 of 2 bone-loading lifts"');
+  ok(leg(legsAgo(9, [5, 1]), 'twiceWeekly').session.legBlock, 'twice weekly: still offered every session until done');
+
+  // Lifts he picks. Same muscle, same history length; he moves from one pulldown to another.
+  const H2 = [];
+  for (let i = 0; i < 12; i++) H2.push(sess(add(T, -48 + i * 4), [i < 4 ? 'cable-pulldown-v-bar' : 'lat-pulldown', 'bench-press', 'lateral-raise']));
+  const ixH = RAW.buildIndex(H2, CAT, T), hb = RAW.habitOf(ixH, cfgF);
+  ok(hb['cable-pulldown-v-bar'].passed && !hb['lat-pulldown'].passed, 'habit: a lift skipped again and again is passed over', hb);
+  ok(hb['lat-pulldown'].rate > hb['cable-pulldown-v-bar'].rate, 'habit: the lift he picks rates higher');
+  const p2 = plan(H2);
+  ok(p2.session.items.some(i => i.id === 'lat-pulldown') && !p2.session.items.some(i => i.id === 'cable-pulldown-v-bar'), 'habit: the passed-over lift is no longer suggested', p2.session.items.map(i => i.id));
+  const alt = P.alternatives('lat-pulldown', { state: p2.state, index: p2.index, config: cfgF, model: p2.model, readiness: p2.readiness }, 5);
+  ok(alt.some(x => x.id === 'cable-pulldown-v-bar' && x.available), 'habit: it is still in the swap list', alt);
+  const back = H2.concat([sess(add(T, -4), ['cable-pulldown-v-bar'])]).filter((s, i) => i !== 11);
+  ok(!RAW.habitOf(RAW.buildIndex(back, CAT, T), cfgF)['cable-pulldown-v-bar'].passed, 'habit: doing it once brings it back');
+  ok(RAW.usualLifts(ixH, cfgF).lats === 1 && RAW.usualLifts(RAW.buildIndex(H2.slice(0, 3), CAT, T), cfgF).lats === undefined, 'habit: usual lifts per muscle, only from enough days');
+  // Everything he likes is too recent: never an empty session while a priority muscle is ready.
+  const H3 = H2.concat([sess(add(T, -2), ['lateral-raise', 'lat-pulldown', 'bench-press'])]);
+  ok(plan(H3).session.items.length > 0, 'habit: retired lifts come back before a session is left empty');
+  ok(!RAW.validateConfig({ failure: { onShare: 0.5, offShare: 0.6 } }).ok, 'config: failure thresholds must leave a gap');
+  ok(RAW.nudgeRecord(pf.readiness, pf.session).advised.toFailure === true, 'nudge record: keeps the style');
+}
+
 console.log(`planner tests: ${passed} passed, ${failed} failed`);
 if (failed) process.exit(1);

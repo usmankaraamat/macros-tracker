@@ -123,7 +123,16 @@ function restSecondsFor(exercises){
   });
   return secs > 0 ? secs : REST_DEFAULT;
 }
+// Keep the screen on while a rest is running: the phone is on the bench, not in a hand.
+let restWake = null;
+async function holdScreen(on){
+  try{
+    if (on && !restWake && navigator.wakeLock) restWake = await navigator.wakeLock.request('screen');
+    else if (!on && restWake){ const l = restWake; restWake = null; await l.release(); }
+  }catch(e){ restWake = null; }               // refused on low battery; the timer still works
+}
 function startRestTimer(seconds){
+  holdScreen(true);
   restTotal = +seconds > 0 ? +seconds : REST_DEFAULT;
   restEnd = Date.now() + restTotal*1000;
   restDone = false;
@@ -135,7 +144,7 @@ function startRestTimer(seconds){
 }
 function stopRestTimer(){
   if (restInt){ clearInterval(restInt); restInt = null; }
-  restEnd = 0; restDone = false;
+  restEnd = 0; restDone = false; holdScreen(false);
   try{ localStorage.removeItem(REST_KEY); localStorage.removeItem(REST_TOTAL_KEY); }catch(e){}
   const el = document.getElementById('restTimer');
   if (el){ el.hidden = true; el.className = 'rest-timer'; }
@@ -168,7 +177,7 @@ function tickRestTimer(){
     if (time) time.textContent = '0:00';
     if (label) label.textContent = 'Rest complete — next set';
     el.className = 'rest-timer done';
-    if (!restDone){ restDone = true; restChime(); haptic(60); announce('Rest complete'); }
+    if (!restDone){ restDone = true; holdScreen(false); restChime(); haptic(60); announce('Rest complete'); }
     try{ localStorage.removeItem(REST_KEY); }catch(e){}   // the rest is over; nothing left to resume
     if (restInt){ clearInterval(restInt); restInt = null; }   // hold the "done" state until the next log or Skip
     return;
@@ -330,6 +339,8 @@ const FATIGUE_LABEL = { ok:'', elevated:'elevated', high:'high' };
 function fatigueLine(ex){
   const f = LedgerCore.fatigueIndex(ex.sets, { rir: ex.rir });
   if (!f.applicable || f.flag === 'ok') return '';
+  // At failure, reps falling 30-40% from set to set is ordinary, so only a collapse is worth a word.
+  if (usuallyToFailure() && f.rawDropoff < 0.5) return '';
   const pct = Math.round(f.rawDropoff * 100);
   const tone = f.flag === 'high' ? 'bad' : 'warn';
   const why = f.flag === 'high' ? ' — typically 10–20%. Often means rest is too short.' : '';
@@ -382,13 +393,23 @@ function renderLiftPending(){
 }
 function liftCommit(){
   if (!liftPending || !liftPending.exercises.length) return;
+  const done = liftPending.exercises, n = done.length;
+  const added = addToSession(done);
+  liftPending = null;
+  document.getElementById('liftInput').value = '';
+  haptic(); startRestTimer(restSecondsFor(done)); render();
+  toast(`Logged ${n} ${n === 1 ? 'exercise' : 'exercises'}` +
+        (added ? ` · ${added} new in the catalogue` : ''));
+}
+// Append sets to the day on screen. list = [{id, name, sets, rir}]; returns how many lifts were new.
+function addToSession(list){
   const w = workoutFor(VIEW_DATE);
   w.date = VIEW_DATE; w.split = splitForDate(VIEW_DATE);
   const now=new Date().toISOString();
   if(!w.startedAt)w.startedAt=now;
   w.endedAt=now; w.updatedAt=now;
   let cat = exerciseCatalog(), added = 0;
-  liftPending.exercises.forEach(x=>{
+  list.forEach(x=>{
     // A lift the catalogue has never seen joins it on first use — that is what keeps
     // every later spelling of it landing on the same trend line.
     if (!cat.some(c=>c.id===x.id)){ cat = cat.concat([{id:x.id, name:x.name, aliases:[]}]); added++; }
@@ -398,15 +419,78 @@ function liftCommit(){
     else w.exercises.push({_id:`exercise_${hashId(`${VIEW_DATE}|${x.id}|${x.equipment||''}`)}`,id:x.id,name:x.name,sets:freshSets,
       rir:x.rir==null?null:x.rir,loggedAt:now,updatedAt:now});
   });
-  const n = liftPending.exercises.length;
-  const restSecs = restSecondsFor(liftPending.exercises);
   if (added) saveCatalog(cat);
   saveWorkout(w);
-  liftPending = null;
-  document.getElementById('liftInput').value = '';
-  haptic(); startRestTimer(restSecs); render();
-  toast(`Logged ${n} ${n === 1 ? 'exercise' : 'exercises'}` +
-        (added ? ` · ${added} new in the catalogue` : ''));
+  return added;
+}
+
+// ---- one set at a time, without typing ---------------------------------------
+// The card's own logger: the load and reps are already filled in (this lift's last set today,
+// else the plan, else last session), so a set is usually one tap. Logging keeps it open for the
+// next set and starts the rest. Only one card has it open.
+let liftQuick = null;                          // {id, name, kg, reps, bw, fail, step}
+function liftSetsBefore(id){
+  const all = allWorkouts();
+  return Object.keys(all).filter(d => d < VIEW_DATE).sort().reverse()
+    .map(d => (all[d].exercises||[]).filter(e => e.id === id)[0]).filter(e => e && (e.sets||[]).length).slice(0, 10);
+}
+// Does this lifter take sets to failure? The planner works it out from the logged history.
+function usuallyToFailure(){
+  const c = coachPlanFor(VIEW_DATE);
+  return !!(c && c.ctx && c.ctx.state.failure && c.ctx.state.failure.on);
+}
+function openLiftQuick(id, name, rx){
+  const today = (workoutFor(VIEW_DATE).exercises||[]).filter(e => e.id === id)[0];
+  const work = ss => (ss||[]).filter(s => !s.warmup), before = liftSetsBefore(id);
+  const seed = work(today && today.sets).pop()
+    || (rx && (rx.kg != null || rx.bw) ? { kg: rx.kg || 0, reps: rx.reps, bw: rx.bw } : null)
+    || work(before[0] && before[0].sets)[0] || { kg: '', reps: 10 };
+  liftQuick = { id, name, kg: seed.kg, reps: seed.reps || 10, bw: !!seed.bw,
+    fail: today && today.rir != null ? +today.rir === 0 : usuallyToFailure(),
+    step: LedgerCore.loadStep([].concat(...before.map(e => work(e.sets).map(s => s.kg)))) };
+}
+function liftQuickHTML(n){
+  const q = liftQuick, step = (key, d, label) => `<button type="button" class="ghost" data-qstep="${key}:${d}" aria-label="${label}">${d < 0 ? '−' : '+'}</button>`;
+  return `<div class="qs">
+    <div class="qs-field">${step('kg', -q.step, `${q.step} kg less`)}<label><input type="number" id="qsKg" inputmode="decimal" min="0" step="any" value="${q.kg}"><span>${q.bw ? 'kg added' : 'kg'}</span></label>${step('kg', q.step, `${q.step} kg more`)}</div>
+    <div class="qs-field">${step('reps', -1, 'One rep less')}<label><input type="number" id="qsReps" inputmode="numeric" min="1" step="1" value="${q.reps}"><span>reps</span></label>${step('reps', 1, 'One rep more')}</div>
+    <label class="qs-fail"><input type="checkbox" id="qsFail"${q.fail ? ' checked' : ''}> Taken to failure</label>
+    <div class="qs-go"><button type="button" class="ghost" id="qsClose">Done</button><button type="button" id="qsLog">Log set ${n}</button></div>
+  </div>`;
+}
+function bindLiftQuick(el){
+  if (!liftQuick || !document.getElementById('qsLog')) return;
+  const kg = document.getElementById('qsKg'), reps = document.getElementById('qsReps');
+  kg.oninput = ()=>{ liftQuick.kg = kg.value; };
+  reps.oninput = ()=>{ liftQuick.reps = reps.value; };
+  [kg, reps].forEach(i => { i.onfocus = ()=> i.select(); });
+  document.getElementById('qsFail').onchange = ev => { liftQuick.fail = ev.target.checked; };
+  document.getElementById('qsClose').onclick = ()=>{ liftQuick = null; render(); };
+  document.getElementById('qsLog').onclick = logQuickSet;
+  el.querySelectorAll('[data-qstep]').forEach(b => { b.onclick = ()=>{
+    const [key, d] = b.dataset.qstep.split(':'), min = key === 'reps' ? 1 : 0;
+    liftQuick[key] = Math.max(min, Math.round(((+liftQuick[key] || 0) + +d) * 100) / 100);
+    (key === 'kg' ? kg : reps).value = liftQuick[key]; haptic();
+  }; });
+}
+function logQuickSet(){
+  const q = liftQuick, kg = +q.kg || 0, reps = Math.round(+q.reps || 0);
+  if (!(reps > 0)){ document.getElementById('qsReps').focus(); return; }
+  if (!q.bw && !(kg > 0)){ document.getElementById('qsKg').focus(); toast('Add the weight first.', { tone:'warn' }); return; }
+  const date = VIEW_DATE, set = q.bw ? { kg, reps, bw: true } : { kg, reps };
+  const had = (workoutFor(date).exercises||[]).filter(e => e.id === q.id)[0], hadRir = had ? had.rir : null;
+  addToSession([{ id: q.id, name: q.name, sets: [set], rir: q.fail ? 0 : null }]);
+  ['qsKg','qsReps'].forEach(k => { delete document.getElementById(k).dataset.draft; });
+  haptic(); startRestTimer(restSecondsFor([{ id: q.id, name: q.name }])); render();
+  toast(`${q.name}: ${SET_TXT(set)}`, { undo: ()=>{
+    if (date !== VIEW_DATE) return;
+    const w = workoutFor(date), at = new Date().toISOString(), i = (w.exercises||[]).findIndex(e => e.id === q.id);
+    if (i < 0) return;
+    const ex = w.exercises[i], gone = ex.sets.pop();
+    w._tombstones = w._tombstones || {}; w._tombstones[gone._id] = at;
+    if (!ex.sets.length){ w._tombstones[ex._id] = at; w.exercises.splice(i, 1); } else { ex.rir = hadRir; ex.updatedAt = at; }
+    saveWorkout(w); stopRestTimer(); render();
+  } });
 }
 // Fallback only: hand the AI the lines the grammar rejected and nothing else. It returns
 // sets, never analysis — every number it emits is shown for confirmation before it lands.
@@ -477,7 +561,7 @@ function liftPlanDay(){
 function renderLiftSession(all, W){
   const w = all[VIEW_DATE] || workoutFor(VIEW_DATE);
   document.getElementById('liftDate').textContent = VIEW_DATE===ACTIVE_DATE ? 'today' : prettyDate(VIEW_DATE);
-  document.getElementById('liftSplit').textContent = ' · ' + splitForDate(VIEW_DATE);
+  document.getElementById('liftSplit').textContent = usesSplit() ? ' · ' + splitForDate(VIEW_DATE) : '';
   const el = document.getElementById('liftSession');
   const exs = w.exercises || [];
   const planned = [];
@@ -491,7 +575,7 @@ function renderLiftSession(all, W){
     const full = String(x.name||''), bare = full.replace(/\s*[—(].*$/, '').trim() || full.trim();
     planned.push({ si, xi, x, id: n.id, log: n.log, bare, matched: n.matched, hasHistory: n.hasHistory, note: full.slice(bare.length).replace(/^[\s—-]+/, '') });
   }));
-  if (!exs.length && !planned.length){
+  if (!exs.length && !planned.length && !liftQuick){
     el.innerHTML = '<div class="empty">Nothing logged for this day.</div>';
     liftEditIdx = null;
     return;
@@ -508,6 +592,9 @@ function renderLiftSession(all, W){
     cards.push({ p, i });
   });
   exs.forEach((e, i) => { if (!used.has(i)) cards.push({ p: null, i }); });
+  // A lift picked from the search box has no card yet: it gets one at the top.
+  const cardId = c => c.p ? c.p.id : exs[c.i].id;
+  if (liftQuick && !cards.some(c => cardId(c) === liftQuick.id)) cards.unshift({ p: null, i: -1 });
 
   const kindTag = p => (p.gen && p.gen.block === 'legs' ? '<span class="tag mine">leg block</span>' : '')
     + `<span class="tag">${p.x.kind === '--' ? 'drill' : p.x.kind === 'C' ? 'comp' : 'iso'}</span>`;
@@ -517,20 +604,22 @@ function renderLiftSession(all, W){
     const sets = ex ? (ex.sets||[]) : [];
     const working = sets.filter(s => !s.warmup).length;
     const m = ex ? LedgerCore.sessionMetrics(ex.sets, {bodyweightKg: bwKg, rir: ex.rir}) : null;
-    const name = p ? p.bare : ex.name;
-    const right = p ? (p.x.target || '') : (m.bestE1RM ? `${m.bestE1RM.toFixed(1)} e1RM` : `${sets.length} set${sets.length===1?'':'s'}`);
-    const last = (p && p.x.kind === '--') ? '' : planLastTop(p ? p.id : ex.id);
+    const name = p ? p.bare : ex ? ex.name : liftQuick.name, id = p ? p.id : ex ? ex.id : liftQuick.id;
+    const quick = liftQuick && liftQuick.id === id;
+    const right = p ? (p.x.target || '') : !ex ? '' : (m.bestE1RM ? `${m.bestE1RM.toFixed(1)} e1RM` : `${sets.length} set${sets.length===1?'':'s'}`);
+    const last = (p && p.x.kind === '--') ? '' : planLastTop(id);
     const todo = p ? Math.max(0, Math.min(12, (p.sets != null ? p.sets : planSetCount(p.x.target)) - working)) : 0;
     const chips = sets.map((s,si)=>
       `<button type="button" class="set-chip done${s.warmup?' warm':''}" data-set="${i}.${si}" title="Tap to toggle warm-up">${SET_TXT(s)}${s.warmup?' <span class="wu">wu</span>':''}</button>`
-    ).join('') + Array.from({length: todo}, (_, k)=> `<span class="set-chip plan">set ${working + k + 1}</span>`).join('');
+    ).join('') + (quick || (p && p.x.kind === '--') ? '' : Array.from({length: Math.max(1, todo)}, (_, k)=>
+      `<button type="button" class="set-chip plan" data-quick="${escapeAttr(id)}">${todo ? `set ${working + k + 1}` : '+ set'}</button>`).join(''));
     const head = `<div class="xc-h"><b class="xc-n">${escapeHtml(name)}${p ? kindTag(p) : ''}</b><i class="xc-t">${escapeHtml(right)}</i></div>`
       + (p && p.note ? `<div class="xc-note">${escapeHtml(p.note)}</div>` : '')
       + (p && p.gen ? `<div class="xc-note">${escapeHtml(p.gen.reasonText)}</div>` : '')
       + (p && p.gen && p.gen.notes && p.gen.notes.length ? `<div class="xc-cue">${p.gen.notes.map(escapeHtml).join(' · ')}</div>` : '')
       + (last ? `<div class="xc-last">${escapeHtml(last)}</div>` : '');
-    // A planned card is one tap to put that exercise into the logger above.
-    const top = p ? `<button type="button" class="xc-add" data-plan="${p.si}:${p.xi}" title="Add ${escapeAttr(p.log)} to the logger">${head}</button>` : head;
+    // Tapping a planned card opens its set logger; a drill has no load, so it goes to the text box.
+    const top = p ? `<button type="button" class="xc-add" data-plan="${p.si}:${p.xi}" title="Log ${escapeAttr(p.log)}">${head}</button>` : head;
     const warmN = sets.filter(s => s.warmup).length;
     const more = ex ? `<details class="xc-more">
         <summary>Details · reps in reserve · edit</summary>
@@ -553,12 +642,14 @@ function renderLiftSession(all, W){
     // alias, which always wins over automatic matching, so the row ticks off.
     const link = p && !p.gen && !p.hasHistory && p.x.kind !== '--' ? liftLinkHTML(p) : '';
     return `<article class="xc${p ? ' xc-planned' : ''}${p && p.gen ? ' xc-gen' : ''}${done ? ' xc-done' : ''}">${top}
-      ${chips ? `<div class="xc-sets">${chips}</div>` : ''}${ex ? fatigueLine(ex) : ''}${swap}${link}${more}</article>`;
+      ${chips ? `<div class="xc-sets">${chips}</div>` : ''}${quick ? liftQuickHTML(working + 1) : ''}${ex ? fatigueLine(ex) : ''}${swap}${link}${more}</article>`;
   };
   // The generated session says how long it should take and what did not fit.
   const genHead = coachOn ? `<div class="tactical lift-session-read">Planned session · about ${coach.session.minutes} min`
     + (coach.session.legBlock ? ' · leg block first' : '')
     + (coach.session.dropped.length ? ` · dropped for time: ${coach.session.dropped.map(d => escapeHtml(d.name)).join(', ')}` : '')
+    + (coach.session.lowerOffer && coach.session.lowerOffer.status === 'passed' && coach.session.lowerOffer.daysSince != null
+      ? ` · Legs: ${coach.session.lowerOffer.daysSince} days ago. Add them any day you like.` : '')
     + ((coach.session.notes||[]).length ? ` · ${coach.session.notes.map(n => escapeHtml(n.text)).join(' · ')}` : '') + '</div>' : '';
   el.innerHTML = genHead + cards.map(card).join('');
   if (coachOn) bindCoachSwaps(el, coach);
@@ -625,9 +716,20 @@ function renderLiftSession(all, W){
     b.onclick = ()=>{
       const [si, xi] = b.dataset.plan.split(':').map(Number);
       const p = planned.filter(q => q.si === si && q.xi === xi)[0];   // si -1 = a generated row
-      if (p) insertLiftName(p.log);
+      if (!p) return;
+      if (p.x.kind === '--'){ insertLiftName(p.log); return; }
+      if (liftQuick && liftQuick.id === p.id) liftQuick = null; else openLiftQuick(p.id, p.log, p.gen && p.gen.prescription);
+      render();
     };
   });
+  el.querySelectorAll('[data-quick]').forEach(b=>{
+    b.onclick = ()=>{
+      const p = planned.filter(q => q.id === b.dataset.quick)[0], ex = exs.filter(e => e.id === b.dataset.quick)[0];
+      openLiftQuick(b.dataset.quick, ex ? ex.name : p.log, p && p.gen && p.gen.prescription);
+      render();
+    };
+  });
+  bindLiftQuick(el);
   // Deload marker: a deliberate light day should not read as regression, so it can be excluded
   // from every lift's trend fit while still being kept as the session you actually did.
   if (exs.length){
@@ -773,8 +875,10 @@ function renderLiftFind(){
 function pickLiftFind(x){
   if (!x) return;
   const inp = document.getElementById('liftFind');
-  inp.value = ''; renderLiftFind();
-  insertLiftName(x.name);
+  inp.value = ''; inp.blur(); renderLiftFind();
+  openLiftQuick(x.id, x.name); render();
+  const qs = document.querySelector('#liftSession .qs');
+  if (qs) qs.closest('.xc').scrollIntoView({ block:'center', behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
 }
 function renderLiftPicker(all){
   liftFindList = liftFindCandidates(all);
@@ -788,6 +892,9 @@ function renderLiftPicker(all){
   }
   renderLiftFind();
 }
+// The weekly split is optional: with every day left on "Rest" the planner decides, and calling a
+// training day "Rest" would be wrong.
+function usesSplit(){ return TRAIN.split.some(s => LedgerCore.isTrainingSplit(s)); }
 function renderLiftChips(all){
   const el = document.getElementById('liftChips'); if (!el) return;
   const sp = splitForDate(VIEW_DATE);
@@ -798,7 +905,7 @@ function renderLiftChips(all){
   const d = past.filter(x => (all[x].split||'') === sp).pop();
   if (!d){ el.hidden = true; el.innerHTML=''; return; }
   el.hidden = false;
-  el.innerHTML = `<button type="button" class="chip" id="liftRepeat">${uiIcon('repeat', 14)} Repeat ${escapeHtml(all[d].split || sp)} <small>${d}</small></button>`;
+  el.innerHTML = `<button type="button" class="chip" id="liftRepeat">${uiIcon('repeat', 14)} Repeat ${usesSplit() ? escapeHtml(all[d].split || sp) : 'last session'} <small>${prettyDate(d)}</small></button>`;
   document.getElementById('liftRepeat').onclick = ()=>{
     // Pre-fill last time's loads so logging is mostly confirming numbers, not typing them.
     document.getElementById('liftInput').value = (all[d].exercises||[]).map(ex=>

@@ -2359,3 +2359,56 @@ details.meal > summary::before { margin-right: 0; }
 #tabLift .wk-list li i { font-style: normal; color: var(--c-mut); }
 #tabLift .wk-list li.wk-rest span { color: var(--c-mut); }
 #tabLift .lift-week .rd-mins { margin-top: 8px; font-size: var(--fs-1); color: var(--c-mut); }
+
+/* ========================= the three daily screens ======================== */
+
+/* Past meals above the composer: one row under the thumb, scrolled sideways. */
+.suggest { display: flex; gap: 8px; margin: 0 calc(-1 * var(--gutter)) 10px; padding: 0 var(--gutter); overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain; }
+.suggest[hidden] { display: none; }
+.suggest::-webkit-scrollbar { display: none; }
+.suggest .chip { flex: none; max-width: 15rem; min-height: var(--tap); margin: 0; padding: 0 14px; font-size: var(--fs-2); color: var(--chalk); }
+.suggest .chip { white-space: nowrap; }
+.suggest .chip span { overflow: hidden; text-overflow: ellipsis; }
+.suggest .chip small { margin-left: 4px; }
+
+/* Weigh-in */
+.wi-row { display: grid; grid-template-columns: 64px 1fr 64px; gap: 10px; margin-bottom: 10px; }
+.wi-step { min-height: 72px; padding: 0; font-size: var(--fs-5, 28px); }
+.wi-field { position: relative; }
+.wi-field input { height: 72px; padding: 0 34px; text-align: center; font-size: 34px; font-weight: 700; font-variant-numeric: tabular-nums; appearance: textfield; -moz-appearance: textfield; }
+.wi-field input::placeholder { color: var(--faint); font-weight: 500; }
+.wi-field input::-webkit-inner-spin-button, .qs input::-webkit-inner-spin-button { display: none; }
+.wi-field span { position: absolute; right: 14px; top: 50%; transform: translateY(-50%); color: var(--graphite); }
+.wi-spark { display: block; width: 100%; height: auto; margin-top: 16px; }
+.wi-spark polyline { fill: none; stroke: var(--rule-lit); stroke-width: 2; stroke-linejoin: round; }
+.wi-spark circle { fill: var(--graphite); } .wi-spark .end { fill: var(--accent); }
+.wi-read { margin: 10px 0 0; color: var(--graphite); } .wi-read b { color: var(--chalk); }
+.wi-how { margin-top: 10px; }
+
+/* A planned card's target gets its own line: it is the thing being read between sets. */
+#liftSession .xc-planned .xc-h { flex-wrap: wrap; row-gap: 4px; }
+#liftSession .xc-planned .xc-t { flex: 1 0 100%; width: 100%; max-width: none; text-align: left; white-space: normal; color: var(--c-ink); }
+
+/* One set at a time */
+.qs { display: grid; gap: 10px; margin-top: var(--sp-3); }
+.qs-field { display: grid; grid-template-columns: 60px 1fr 60px; gap: 8px; }
+.qs-field button { min-height: 56px; padding: 0; font-size: 26px; }
+.qs-field label { position: relative; margin: 0; letter-spacing: 0; text-transform: none; }
+.qs-field input { height: 56px; padding: 0 72px 0 16px; font-size: 26px; font-weight: 700; font-variant-numeric: tabular-nums; appearance: textfield; -moz-appearance: textfield; }
+.qs-field label span { position: absolute; right: 14px; top: 50%; transform: translateY(-50%); font-size: var(--fs-2); color: var(--c-mut); pointer-events: none; }
+.qs-fail { display: flex; align-items: center; gap: 10px; min-height: var(--tap); margin: 0; font-size: var(--fs-2); letter-spacing: 0; text-transform: none; color: var(--c-ink); }
+.qs-fail input { width: 22px; height: 22px; min-height: 0; margin: 0; accent-color: var(--accent); }
+.qs-go { display: grid; grid-template-columns: 1fr 2.4fr; gap: 8px; } .qs-go button { min-height: 54px; }
+.xc-sets button.set-chip.plan { min-height: var(--tap); color: var(--c-ink); }
+/* The text box is the second way in now: its button appears once there is text to log. */
+#liftInput:placeholder-shown ~ .omni-actions { display: none; }
+.xc-sets .set-chip { flex: 0 1 calc(25% - 5px); }
+#liftInput:focus, #liftInput:not(:placeholder-shown) { min-height: 96px; }
+
+/* The rest timer stays on screen while the cards scroll under it. */
+.rest-timer { position: fixed; z-index: 41; left: 0; right: 0; bottom: 0; max-width: 620px; margin: 0 auto; border-width: 1px 0 0; border-radius: 0;
+  padding: 12px var(--gutter) calc(12px + env(safe-area-inset-bottom)); background: var(--bench); }
+.rest-timer[hidden] { display: none; }
+.rest-timer-row { margin-top: 6px; } .rest-timer-time { font-size: 28px; font-weight: 700; } .rest-timer-skip { min-height: var(--tap); padding: 4px 20px; }
+#tabLift:has(.rest-timer:not([hidden])) { padding-bottom: 96px; }
+body:has(#tabLift:not([hidden]) .rest-timer:not([hidden])) .toast { bottom: calc(100px + env(safe-area-inset-bottom)); }

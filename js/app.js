@@ -466,6 +466,7 @@ function syncComposerTray(){
   const wasOpen = !tray.hidden;
   tray.hidden = status.hidden && !pending.length;
   if (!tray.hidden && !wasOpen) tray.scrollTop = 0;
+  if (typeof renderSuggestions === 'function' && ACTIVE_TAB === 'today') renderSuggestions();
   measureComposer();
 }
 // Publish the composer's real height so the page can reserve it. offsetHeight
@@ -481,7 +482,7 @@ measureComposer();
 // "Log a meal" always exposes the offline-history library. The remaining rows
 // still participate in the visibility check for older/embedded markup.
 function syncAddPanel(){
-  const empty = ['offlineMealsBtn','tplChips','freqChips','manualBlock']
+  const empty = ['offlineMealsBtn','tplChips','manualBlock']
     .every(id => document.getElementById(id).hidden);
   document.getElementById('addPanel').hidden = empty;
 }

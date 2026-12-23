@@ -127,9 +127,14 @@ function saveWeights(map, meta){
   try{ localStorage.setItem('ledger_weights', JSON.stringify(map));
        localStorage.setItem('ledger_weights_meta', JSON.stringify(meta)); }catch(e){}
 }
-document.getElementById('wSaveBtn').onclick = ()=>{
+document.getElementById('wSaveBtn').onclick = async ()=>{
   const v = parseFloat(document.getElementById('wIn').value);
   if (!v || v <= 0){ document.getElementById('wIn').focus(); return; }
+  // 37.2 for 73.2 would bend every trend that reads this, so a jump gets one question.
+  const date = VIEW_DATE, near = LedgerCore.weighInSummary(weightSeries(), date);
+  if (near && near.last && Math.abs(v - near.last.kg) > 4 && !(await confirmSheet({ title: `Log ${v} kg?`,
+    body: `Your last weigh-in was ${near.last.kg} kg, on ${prettyDate(near.last.date)}.`, confirmLabel: `Log ${v} kg` }))) return;
+  if (date !== VIEW_DATE) return;
   const map = weightsMap(), meta = weightsMeta();
   map[VIEW_DATE] = v; meta[VIEW_DATE] = new Date().toISOString();
   saveWeights(map, meta); scheduleSync();

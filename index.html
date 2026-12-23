@@ -396,7 +396,6 @@
       <span class="tactical">Every previously logged meal stays searchable without internet.</span>
     </div>
     <div class="chips" id="tplChips" hidden></div>
-    <div class="chips" id="freqChips" hidden></div>
 
     <!-- Manual USDA logging — revealed from the composer's ⌃ menu -->
     <div id="manualBlock" hidden style="margin-top:16px;border-top:1px solid var(--rule);padding-top:16px">
@@ -471,16 +470,17 @@
   <!-- WEIGH-IN -->
   <section class="panel">
     <span class="panel-title">Weigh-in · <span id="wDate">today</span></span>
-    <div class="row" style="grid-template-columns:1fr 84px">
-      <div>
-        <label for="wIn">Morning weight (kg)</label>
-        <input type="number" id="wIn" min="0" step="0.1" inputmode="decimal" placeholder="78.4">
-      </div>
-      <div style="display:flex;align-items:flex-end">
-        <button type="button" id="wSaveBtn">Log</button>
-      </div>
+    <label for="wIn" class="sr-only">Morning weight in kilograms</label>
+    <div class="wi-row">
+      <button type="button" class="ghost wi-step" id="wMinus" aria-label="0.1 kg less">−</button>
+      <div class="wi-field"><input type="number" id="wIn" min="0" step="0.1" inputmode="decimal" enterkeyhint="done"><span aria-hidden="true">kg</span></div>
+      <button type="button" class="ghost wi-step" id="wPlus" aria-label="0.1 kg more">+</button>
     </div>
-    <div class="tactical" id="wLogHint" style="margin-top:8px">Weigh first thing, after the toilet, before eating or drinking — same conditions each day so the trend reflects fat, not last night's dinner. The full trend and corridor cross-check live on <b>Trends</b>.</div>
+    <button type="button" id="wSaveBtn">Log weight</button>
+    <div id="wRead"></div>
+    <details class="wi-how"><summary>How to weigh</summary>
+      <div class="tactical" id="wLogHint">Weigh first thing, after the toilet, before eating or drinking — same conditions each day so the trend reflects fat, not last night's dinner. The full trend and corridor cross-check live on <b>Trends</b>.</div>
+    </details>
   </section>
 
   <!-- BODY-FAT ESTIMATE -->
@@ -667,7 +667,7 @@
       <div id="liftFindResults" class="lift-find-results" hidden></div>
       <div class="chips" id="liftChips" hidden></div>
       <label for="liftInput" class="sr-only">Describe your sets</label>
-      <textarea id="liftInput" rows="3" placeholder="One exercise per line — bicep curls 20x12, 20x8, 15x14&#10;bench 60kg 8, 8, 6 rir 2"></textarea>
+      <textarea id="liftInput" rows="1" placeholder="Or type it: bench 60kg 8, 8, 6"></textarea>
       <div class="omni-actions">
         <button type="button" id="liftBtn" class="omni-primary">Log sets</button>
         <button type="button" class="omni-chip" id="liftAiBtn" hidden title="Have the AI read a line the parser could not">Ask AI</button>
@@ -879,6 +879,8 @@
     <span id="photoName" class="grow"></span>
     <button type="button" class="icon-btn" id="photoClear" aria-label="Remove photo"><span data-ui-icon="close"></span></button>
   </div>
+  <!-- Past meals, one tap from the weigh sheet: ordered by the time of day, narrowed by typing. -->
+  <div class="suggest" id="suggestRow" role="group" aria-label="Meals you have logged before" hidden></div>
   <div class="composer-bar">
     <label for="nlInput" class="sr-only">Describe a meal</label>
     <textarea id="nlInput" rows="1" placeholder="Describe a meal…"></textarea>

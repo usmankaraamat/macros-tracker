@@ -112,6 +112,20 @@
     learning: { minPerSide: 15, minTotal: 30, mediumZ: 1.5, highZ: 2.5, highTotal: 80, hardFloorDays: 2 },
     volumeStep: 2,              // weekly sets added or removed by the between-week adjustment
     volumeAims: {},             // muscle -> weekly aim, written by adjustVolume()
+    // Someone who takes nearly every set to failure (see failureStyle). On when at least onShare of
+    // the last `window` lifts with a recorded RIR were at 0, off again under offShare; the gap
+    // between the two stops one odd session flipping the plan. At least minLifts ratings over
+    // minSessions sessions are needed, so a new log never triggers it.
+    failure: { window: 30, minLifts: 15, minSessions: 4, onShare: 0.75, offShare: 0.55,
+      dropoffHigh: 0.50,        // reps fall much more set to set at failure (median 38% in the log)
+      fatigueFactor: 1.2,       // a set to failure leaves more behind than one stopped short
+      maxSets: 3,               // sets per lift; more lifts rather than a 4th set to failure
+      addLoadReps: 2,           // add load once the next load should still allow the range's low end + this
+      lightenBelow: 3 },        // go lighter only when the true max is more than this under the range
+    // Which lifts he actually picks for a muscle, from the sessions that trained it (see habitOf).
+    habit: { sessions: 8, decay: 0.9, prior: 0.35, priorWeight: 2, weight: 3,
+      passAfter: 3,             // passed over this many times in a row = no longer suggested
+      liftDays: 12, minLiftDays: 6, extraLift: 0.25 },   // his usual lifts per muscle (usualLifts)
     stallRotateDays: 21,        // no new best for this long (and 3+ sessions) = rotate the lift out
     stapleWindowDays: 56        // "recent" for how familiar a lift is
   };
@@ -123,6 +137,8 @@
     chest: 'torso', lats: 'torso', upperBack: 'torso', traps: 'torso' };
   const lowerGapDays = cfg => cfg.lowerFrequency === 'weekly' ? 7 : cfg.lowerFrequency === 'fortnightly' ? 14 : cfg.legBlockGapDays;
   const lowerFloorFactor = cfg => cfg.lowerFrequency === 'weekly' ? 0.5 : cfg.lowerFrequency === 'fortnightly' ? 0.25 : 1;
+  // Trains legs weekly or less: the lower lift is offered once per 7 days, never owed.
+  const lowerRelaxed = cfg => cfg.lowerFrequency !== 'twiceWeekly';
   const PRIORITY_WEIGHTS = [1.5, 1.4, 1.3, 1.2, 1.1, 1.05];
 
   function isObj(x) { return x && typeof x === 'object' && !Array.isArray(x); }
@@ -197,6 +213,9 @@
     const s = c.setsPerLift;
     if (!(s.min >= 1) || !(s.min <= s.max) || s.max > 8) e.push('setsPerLift needs 1 <= min <= max <= 8');
     if (!(c.maxLiftsPerSession >= 1 && c.maxLiftsPerSession <= 12)) e.push('maxLiftsPerSession must be 1..12');
+    const fl = c.failure;
+    if (!isObj(fl) || !(fl.offShare > 0) || !(fl.offShare < fl.onShare) || !(fl.onShare <= 1) || !(fl.minLifts >= 1) || !(fl.window >= fl.minLifts))
+      e.push('failure needs 0 < offShare < onShare <= 1 and 1 <= minLifts <= window');
     if (!(c.volumeStep >= 0 && c.volumeStep <= 6)) e.push('volumeStep must be 0..6');
     return { ok: e.length === 0, errors: e, config: c };
   }
@@ -307,6 +326,7 @@
     LOWER_ACCESSORY: 'lower accessory, after the lower lift',
     AXIAL_DUE: 'no squat or deadlift for 4 days, so this one is a loaded lift (bone loading)',
     BONE_WEEK: 'a loaded lift is due to reach two this week (bone loading)',
+    BONE_LEG_DAY: 'a squat or deadlift, to make the leg day count (bone loading)',
     SMITH_RDL_FREE_BAR: 'no Smith machine Romanian deadlift (back): free bar, find a load',
     KNEE_EXT_2_SHORT: 'stop 2 reps short on leg extension (knee)',
     FEET_HIGH: 'feet high on the platform (knee)',
@@ -316,10 +336,30 @@
     INCLINE_FIRST: 'incline preferred over flat for chest',
     VERTICAL_FIRST: 'chin-ups and pulldowns preferred over rows for lats'
   };
+  // Notes reworded for someone who trains to failure: a suggestion with its reason, not an order.
+  const FAILURE_WORDS = {
+    KNEE_EXT_2_SHORT: 'easier on the knee with 2 reps left on leg extension'
+  };
+  const noteWords = (codes, failure) => codes.map(c => (failure && FAILURE_WORDS[c]) || REASON_WORDS[c]).filter(Boolean);
+  // The effort part of the line. rx.failureStyle: he trains to failure, so a cap above 0 is
+  // only ever a suggestion.
+  const effortText = rx => !rx.failureStyle ? `stop ${rx.rirCap} short` : rx.rirCap === 0 ? 'to failure' : `ideally ${rx.rirCap} left`;
   const rxText = rx => {
     const load = rx.bw ? (rx.kg > 0 ? `bw+${rx.kg}kg` : 'bw') : `${rx.kg}kg`;
-    return `${rx.sets} × ${rx.reps} at ${load}, stop ${rx.rirCap} short`;
+    return `${rx.sets} × ${rx.reps} at ${load}, ${effortText(rx)}`;
   };
+  // Reps he can do to failure at kg, given a true max of `reps` at `fromKg` (Epley, both ways).
+  const maxRepsAt = (kg, fromKg, reps) => Math.max(1, Math.round(30 * (fromKg * (1 + reps / 30) / kg - 1)));
+  // Lifts where a rep or two in reserve is still suggested to a failure trainer: leg extension
+  // (knee) and the loaded lower lifts (squat, deadlift), where a missed rep lands on the spine.
+  const keepsReserve = info => isLegExtension(info) || (isLowerLift(info) && isAxialLift(info, 0));
+  // Reps in reserve planned for one lift today. extra: the pull-back addition. A failure trainer
+  // gets 0 on a normal day and a suggested 1 on a pull-back day, where a set comes off as well.
+  function effortCap(info, isLeg, cfg, extra, failure) {
+    const base = isLeg ? cfg.rirCap.legs : info.pattern === 'compound' ? cfg.rirCap.compound : cfg.rirCap.isolation;
+    const cap = failure && !keepsReserve(info) ? (extra > 0 ? 1 : 0) : Math.min(5, base + (extra || 0));
+    return isLegExtension(info) ? Math.max(cap, 2) : cap;
+  }
   // Every suggested load passes core.loadJumpCheck against the lift's last 14 days (same lift,
   // same equipment tag). A warn is stepped down one load step at a time until it passes.
   function capLoad(index, id, kg, config) {
@@ -355,7 +395,9 @@
     if (j.held) { kg = j.kg; codes.push('LOAD_JUMP_HELD'); }
     if (kg === rx.kg) return { rx: rx, codes: codes };
     const out = Object.assign({}, rx, { kg: kg });
-    if (rx.rule === 'ADD_LOAD' && kg <= (rx.last ? rx.last.kg : kg)) { out.reps = rx.repHigh; out.rule = 'LOAD_HELD'; }
+    // To failure, a changed load changes the reps he can get: read them off his last true max.
+    if (rx.failureStyle && rx.trueMax && kg > 0) out.reps = Math.max(1, Math.min(rx.repHigh, maxRepsAt(kg, rx.last.kg, rx.trueMax) - rx.rirCap));
+    if (rx.rule === 'ADD_LOAD' && kg <= (rx.last ? rx.last.kg : kg)) { out.reps = rx.failureStyle ? Math.max(1, rx.trueMax + 1 - rx.rirCap) : rx.repHigh; out.rule = 'LOAD_HELD'; }
     else if (codes.indexOf('RETURN_EASY') >= 0) out.rule = 'RETURN_EASY';
     out.text = rxText(out);
     return { rx: out, codes: codes };
@@ -503,6 +545,73 @@
              confidence: t.confidence, pctPerMonth: t.pctPerMonth, lastTop: lastTop, lastRir: lastRir,
              lastSets: lastReal ? lastReal.sets : [], dropoff: dropoff,
              daysSinceBest: daysSinceBest, sessionsSinceBest: sinceBest, stalled: stalled };
+  }
+
+  // Does he train to failure? Read from the log, never asked: the share of recent rated lifts at
+  // RIR 0, walked session by session so the on/off thresholds have memory. Deload and planned
+  // sessions say nothing about habit. Someone who leaves reps in reserve is never affected.
+  function failureStyle(index, config) {
+    const F = resolveConfig(config).failure;
+    let on = false, share = null, n = 0;
+    const seen = [];                                  // {zero, session} for rated lifts, oldest first
+    index.sessions.forEach((s, i) => {
+      if (s.planned || s.deload) return;
+      s.exercises.forEach(x => { if (x.rir != null && x.rir !== '' && isFinite(+x.rir)) seen.push({ zero: +x.rir === 0, session: i }); });
+      const w = seen.slice(-F.window);
+      n = w.length;
+      share = n ? w.filter(q => q.zero).length / n : null;
+      if (n < F.minLifts || new Set(w.map(q => q.session)).size < F.minSessions) return;
+      if (!on && share >= F.onShare) on = true;
+      else if (on && share < F.offShare) on = false;
+    });
+    return { on: on, share: share == null ? null : Math.round(share * 100) / 100, n: n };
+  }
+  // How many lifts he usually does for a muscle on a day he trains it (his last liftDays such
+  // days). One more than that is only suggested when little else is ready.
+  function usualLifts(index, config) {
+    const H = resolveConfig(config).habit, days = {}, out = {};
+    index.sessions.forEach(s => {
+      if (s.planned) return;
+      const per = {};
+      s.exercises.forEach(x => { const g = index.info[x.id].primary; if (g) { const p = per[g] = per[g] || { sets: 0, lifts: 0 }; p.sets += x.sets.length; p.lifts++; } });
+      Object.keys(per).forEach(g => { if (per[g].sets >= 2) (days[g] = days[g] || []).push(per[g].lifts); });
+    });
+    Object.keys(days).forEach(g => {
+      const d = days[g].slice(-H.liftDays);
+      if (d.length >= H.minLiftDays) out[g] = Math.max(1, Math.round(d.reduce((a, n) => a + n, 0) / d.length));
+    });
+    return out;
+  }
+  // How often he picks each lift when he trains its muscle. An opportunity is a real session with
+  // 2+ sets for that primary muscle, since the lift was first logged, when the lift was outside
+  // its window. Newer sessions count more. passed: his last passAfter chances or more all went to
+  // another lift for the same muscle.
+  function habitOf(index, config) {
+    const cfg = resolveConfig(config), H = cfg.habit, out = {}, byMuscle = {};
+    index.sessions.forEach(s => {
+      if (s.planned) return;
+      const sets = {}, ids = {};
+      s.exercises.forEach(x => { const g = index.info[x.id].primary; if (g) sets[g] = (sets[g] || 0) + x.sets.length; ids[x.id] = 1; });
+      Object.keys(sets).forEach(g => { if (sets[g] >= 2) (byMuscle[g] = byMuscle[g] || []).push({ date: s.date, ids: ids }); });
+    });
+    Object.keys(index.byLift).forEach(id => {
+      const real = index.byLift[id].filter(h => !h.planned).map(h => h.date);
+      if (!real.length) return;
+      const list = byMuscle[index.info[id].primary] || [];
+      let w = 1, opp = 0, took = 0, n = 0, missed = 0, open = true;
+      for (let i = list.length - 1; i >= 0 && n < H.sessions; i--) {
+        const s = list[i];
+        if (s.date < real[0]) break;
+        if (!s.ids[id]) {
+          const prev = real.filter(d => d < s.date).pop();
+          if (prev && dnum(s.date) - dnum(prev) < cfg.liftWindow.earliest) continue;
+          if (open) missed++;
+        } else { took += w; open = false; }
+        opp += w; w *= H.decay; n++;
+      }
+      out[id] = { rate: (took + H.prior * H.priorWeight) / (opp + H.priorWeight), chances: n, missedInARow: missed, passed: missed >= H.passAfter };
+    });
+    return out;
   }
 
   // =====================================================================================
@@ -697,6 +806,8 @@
       const hours = (dnum(today) - dnum(d)) * 24;
       MUSCLES.forEach(g => { if (perDay[d][g]) fatigue[g] += perDay[d][g] * Math.exp(-hours / tauOf(g)); });
     });
+    const failure = failureStyle(index, cfg);
+    if (failure.on) MUSCLES.forEach(g => { fatigue[g] *= cfg.failure.fatigueFactor; });
     const wholeBody = r1(MUSCLES.reduce((a, g) => a + fatigue[g], 0));
     // The last day each muscle was a main target: 2+ sets of lifts whose primary muscle it is.
     // Two lifts for one muscle (cable and seated lateral raises) are the same muscle to recover.
@@ -727,7 +838,7 @@
     let consecutive = 0;
     for (let d = addDays(today, -1); tr[d]; d = addDays(d, -1)) consecutive++;
     const lastSession = index.sessions.length ? index.sessions[index.sessions.length - 1] : null;
-    return { today: today, range: range, muscles: muscles, lifts: lifts, untaggedSets: r1(done.__untagged || 0), wholeBody: wholeBody,
+    return { today: today, range: range, muscles: muscles, lifts: lifts, failure: failure, habit: habitOf(index, cfg), usualLifts: usualLifts(index, cfg), untaggedSets: r1(done.__untagged || 0), wholeBody: wholeBody,
              consecutive: consecutive, lastSessionDate: lastSession ? lastSession.date : null,
              daysSinceLast: lastSession ? dnum(today) - dnum(lastSession.date) : null,
              sessionsLast7: index.sessions.filter(s => s.date >= addDays(today, -7)).length };
@@ -743,10 +854,11 @@
   function fatigueSignals(index, state, cfg) {
     const R = cfg.readiness;
     const last = index.sessions.filter(s => !s.planned).slice(-1)[0];
+    const high = state.failure && state.failure.on ? cfg.failure.dropoffHigh : R.dropoffHigh;
     const drops = [];
     if (last && last.date >= addDays(index.today, -3)) last.exercises.forEach(x => {
       const f = dropoffOf(x.sets, x.rir);
-      if (f && f.rawDropoff > R.dropoffHigh) drops.push({ id: x.id, name: x.name, from: f.from, to: f.to, dropoff: f.rawDropoff });
+      if (f && f.rawDropoff > high) drops.push({ id: x.id, name: x.name, from: f.from, to: f.to, dropoff: f.rawDropoff });
     });
     drops.sort((a, b) => b.dropoff - a.dropoff || (a.id < b.id ? -1 : 1));
     const regressing = Object.keys(state.lifts).map(id => state.lifts[id])
@@ -826,12 +938,14 @@
     // Modifiers the session generator applies. Pull-back signals tighten effort even when the
     // headline answer is swap, because both can be true at once.
     const pullBack = has('pull_back') || lighter;
+    const failing = !!(state.failure && state.failure.on);
     const avoid = {};
     sig.regressing.forEach(l => { avoid[l.id] = 'REGRESSING'; });
     if (pullBack) sig.drops.forEach(d => { avoid[d.id] = avoid[d.id] || 'DROPOFF'; });
     inWindow.forEach(id => { avoid[id] = 'IN_WINDOW'; });
     const modifiers = { rirExtra: pullBack ? cfg.pullBackRirExtra + (lighter ? 1 : 0) : 0,
-                        lighter: lighter, setsDelta: lighter ? -1 : 0, avoid: avoid };
+                        // He trains to failure anyway, so a pull-back day takes a set off instead.
+                        lighter: lighter, setsDelta: lighter || (pullBack && failing) ? -1 : 0, avoid: avoid };
 
     // Facts, most relevant first. The card shows four; the rest are there for the full view.
     const facts = [];
@@ -850,8 +964,13 @@
     if (top && top.daysSince != null) fact('DAYS_SINCE_PRIORITY', top.daysSince, `${plural(top.daysSince, 'day')} since ${LABEL[top.muscle].toLowerCase()}`);
     // Bone loading is a fact, never a rule that forces a lower lift: the card shows any shortfall.
     // Ahead of "days since legs" so the collapsed card (four facts) keeps it in view.
+    // With legs once a week or less, two a week is out of reach by choice: mention it only when a
+    // fortnight has gone by with none.
     const bone = boneStatus(index, 7);
-    if (bone.axial < 2 && (bone.sessions >= 2 || cfg.lowerFrequency !== 'twiceWeekly')) fact('BONE_LOADING', bone, `${bone.axial} of 2 bone-loading lifts this week`);
+    if (lowerRelaxed(cfg)) {
+      const two = boneStatus(index, 14);
+      if (!two.axial && two.sessions >= 2) fact('BONE_LOADING', two, 'no bone-loading lift in 2 weeks');
+    } else if (bone.axial < 2 && bone.sessions >= 2) fact('BONE_LOADING', bone, `${bone.axial} of 2 bone-loading lifts this week`);
     fact('DAYS_SINCE_LEGS', legDays === 999 ? null : legDays, legDays === 999 ? 'no leg work logged' : `${plural(legDays, 'day')} since legs`);
     // A fact only: days in a row never change the answer by themselves.
     fact('IN_A_ROW', wouldBe, wouldBe === 1 ? 'first day after a rest day' : `would be day ${wouldBe} in a row`);
@@ -874,7 +993,8 @@
       if (code === 'LOW_FEEL_AND_FATIGUE') return 'You feel low and your last sessions show fatigue. Take today off.';
       return `${plural(sig.regressing.length, 'lift')} regressing and reps fell off set to set. Take today off.`;
     }
-    if (lighter) return 'A rest day is due. Do a short session: fewer sets, further from failure.';
+    const failing = !!(state.failure && state.failure.on);
+    if (lighter) return failing ? 'A rest day is due. Do a short session with fewer sets.' : 'A rest day is due. Do a short session: fewer sets, further from failure.';
     if (answer === 'swap') {
       if (code === 'PLANNED_IN_WINDOW') { const l = r.data.lifts[0]; return `${l.name} was done ${plural(l.daysSince, 'day')} ago. Train something else today.`; }
       return `${LABEL[r.data.muscle]} was trained ${plural(r.data.daysSince, 'day')} ago. Train other muscles today.`;
@@ -887,6 +1007,7 @@
         LOW_INTAKE_YESTERDAY: 'You ate well under your floor yesterday.',
         WHOLE_BODY_FATIGUE: 'A lot of training in the last few days is still in your system.'
       }[code] || '';
+      if (failing) return `${why} One set fewer per lift today, and a rep left in the tank if you can.`.trim();
       return `${why} Stop compounds with ${capC} reps left.`.trim();
     }
     return state.daysSinceLast == null ? 'No history yet. Train and log it.' : `${plural(state.daysSinceLast, 'day')} since your last session and no fatigue signals.`;
@@ -897,7 +1018,7 @@
   // =====================================================================================
   // How a lift scores as the pick for a muscle. Higher is better; ties break on id so the
   // output never depends on object key order.
-  function liftScore(l, win, cfg) {
+  function liftScore(l, win, cfg, habit) {
     const reasons = [];
     let s = 0;
     // Familiarity: staples beat lifts done once or twice. A never-logged lift is a last resort.
@@ -911,6 +1032,12 @@
     if (l.daysSince != null) {
       if (l.daysSince > win.idealMax) { s += 1.5; reasons.push('OVERDUE'); }
       else if (l.daysSince >= win.idealMin) { s += 1; reasons.push('IN_IDEAL_WINDOW'); }
+    }
+    // What he picks himself for this muscle.
+    if (habit) {
+      s += cfg.habit.weight * (habit.rate - cfg.habit.prior);
+      if (habit.passed) reasons.push('PASSED_OVER');
+      else if (habit.chances >= 3 && habit.rate >= 0.5) reasons.push('YOUR_PICK');
     }
     return { score: s, reasons: reasons };
   }
@@ -928,14 +1055,20 @@
     // only lower compounds can), so the free-bar RDL is offered when the Smith one was his only hinge.
     const pickable = l => !isSmithHinge(l.info) && (!o.lowerCompoundOnly || lowerKind(l.info));
     const anyFamiliar = pool.some(id => familiar(state.lifts[id]) && pickable(state.lifts[id]));
+    // A lift he keeps passing over is retired the same way while the muscle has one he does do and
+    // is not stalled on (a stall brings the others back, for variety).
+    // It stays in the swap list, and doing it once brings it back.
+    const passed = id => !!(state.habit && state.habit[id] && state.habit[id].passed);
+    const anyKept = !o.keepPassed && pool.some(id => familiar(state.lifts[id]) && pickable(state.lifts[id]) && !passed(id) && !state.lifts[id].stalled);
     return pool.map(id => {
       const l = state.lifts[id];
       const win = effectiveWindow(model, cfg, id, l.info.primary);
-      const sc = liftScore(l, win, cfg);
+      const sc = liftScore(l, win, cfg, state.habit && state.habit[id]);
       let blocked = null;
       if (l.daysSince != null && l.daysSince < win.earliest) blocked = 'IN_WINDOW';
       else if (anyEq && !eq[l.info.equipment] && l.sessions === 0) blocked = 'EQUIPMENT_UNKNOWN';
       else if (anyFamiliar && !familiar(l)) blocked = 'RARELY_DONE';
+      else if (anyKept && passed(id)) blocked = 'PASSED_OVER';
       else if (o.avoid && o.avoid[id]) blocked = o.avoid[id];
       else if (o.chosen && o.chosen[id]) blocked = 'ALREADY_TODAY';
       else if (isSmithHinge(l.info)) blocked = 'SMITH_RDL';
@@ -965,10 +1098,45 @@
     return cands[0] || null;
   }
 
+  // The same for someone who trains to failure. The reps he got are his true max at that load
+  // (plus any he says he left), so the target is what he can do today: one more than last time,
+  // or the reps his max predicts at the next load. His last set is not asked to reach the top of
+  // the range, because reps always fall set to set at failure. A cap above 0 comes off the target.
+  function prescribeFailure(l, cfg, rirCap, sets, isLegBlock) {
+    const info = l.info, F = cfg.failure;
+    const range = isLegBlock ? cfg.repRange.legs : cfg.repRange[info.pattern === 'compound' ? 'compound' : 'isolation'];
+    const lo = range[0], hi = range[1];
+    const step = cfg.loadStep[info.equipment] != null ? cfg.loadStep[info.equipment] : cfg.loadStep.other;
+    const base = { sets: sets, rirCap: rirCap, repLow: lo, repHigh: hi, failureStyle: true, toFailure: rirCap === 0 };
+    if (!l.lastTop) return Object.assign(base, { kg: null, bw: false, reps: lo, rule: 'NEW',
+      text: rirCap ? `find a load for ${lo} reps, ideally ${rirCap} left` : `find a load you fail at around ${lo} reps` });
+    const top = l.lastTop;
+    const same = l.lastSets.filter(s => (+s.kg || 0) === top.kg && !!s.bw === top.bw).map(s => +s.reps);
+    const atTop = same.length ? same : [top.reps];
+    const first = atTop.length > 1 ? Math.max(atTop[0], atTop[1]) : atTop[0];
+    const left = l.lastRir || 0;
+    const trueMax = first + left;
+    const canStep = step > 0 && !top.bw && top.kg > 0;
+    let kg = top.kg, max, rule;
+    if (canStep && l.verdict !== 'regressing' && (maxRepsAt(top.kg + step, top.kg, trueMax) >= lo + F.addLoadReps || trueMax >= hi + 5)) {
+      kg = top.kg + step; max = maxRepsAt(kg, top.kg, trueMax); rule = 'ADD_LOAD';
+    } else if (canStep && top.kg - step > 0 && trueMax < lo - F.lightenBelow) {
+      kg = top.kg - step; max = maxRepsAt(kg, top.kg, trueMax); rule = 'LIGHTEN';
+    } else { max = left ? trueMax : trueMax + 1; rule = 'ADD_REPS'; }
+    kg = Math.round(kg * 100) / 100;
+    const reps = Math.max(1, max - rirCap);
+    if (rule === 'ADD_REPS' && reps <= first) rule = 'HOLD';
+    const rx = Object.assign(base, { kg: kg, bw: top.bw, reps: reps, rule: rule, trueMax: trueMax,
+      last: { kg: top.kg, reps: atTop, rir: l.lastRir, date: top.date } });
+    rx.text = rxText(rx);
+    return rx;
+  }
+
   // Double progression from the last real session: same load for more reps until the top
   // of the range, then more load and back to the bottom. Reps are converted to the new RIR
   // cap: reps you can do stopping `cap` short ≈ last reps + last RIR - cap.
-  function prescribe(l, cfg, rirCap, sets, isLegBlock) {
+  function prescribe(l, cfg, rirCap, sets, isLegBlock, failure) {
+    if (failure) return prescribeFailure(l, cfg, rirCap, sets, isLegBlock);
     const info = l.info;
     const range = isLegBlock ? cfg.repRange.legs : cfg.repRange[info.pattern === 'compound' ? 'compound' : 'isolation'];
     const lo = range[0], hi = range[1];
@@ -1027,18 +1195,18 @@
     const credit = {}, sessionCredit = {};
     MUSCLES.forEach(g => { credit[g] = state.muscles[g].done; sessionCredit[g] = 0; });
     const items = [], chosen = {};
+    const failing = !!(state.failure && state.failure.on);
+    const maxSets = failing ? Math.max(cfg.setsPerLift.min, Math.min(cfg.setsPerLift.max, cfg.failure.maxSets)) : cfg.setsPerLift.max;
     const movementsFor = {};
     const deficitNow = g => Math.max(0, state.muscles[g].target.aim - credit[g]);
     const recovered = g => isRecovered(state.muscles[g], cfg);
     const addItem = (pick, g, sets, block, why) => {
       const l = pick.lift;
       const isLeg = block === 'legs';
-      const capBase = isLeg ? cfg.rirCap.legs : l.info.pattern === 'compound' ? cfg.rirCap.compound : cfg.rirCap.isolation;
-      const rirCap = Math.min(5, capBase + (mod.rirExtra || 0));
+      // Knee: leg extension always stops at least 2 reps short (effortCap).
+      const extCap = effortCap(l.info, isLeg, cfg, mod.rirExtra, failing);
       const s = Math.max(cfg.setsPerLift.min, sets + (mod.setsDelta || 0));
-      // Knee: leg extension always stops at least 2 reps short.
-      const extCap = isLegExtension(l.info) ? Math.max(rirCap, 2) : rirCap;
-      const raw = prescribe(l, cfg, extCap, s, isLeg);
+      const raw = prescribe(l, cfg, extCap, s, isLeg, failing);
       const safe = applyRules(l, raw, cfg, index, { lowerSlot: isLeg });
       const rx = safe.rx;
       const rules = safe.codes.slice();
@@ -1047,12 +1215,12 @@
       if (isLeg && l.info.pattern === 'compound') rules.unshift('LOWER_SLOT');
       if (isLeg && l.info.pattern !== 'compound') rules.unshift('LOWER_ACCESSORY');
       (pick.reasons || []).forEach(c => { if ((c === 'AXIAL_DUE' || c === 'INCLINE_FIRST' || c === 'VERTICAL_FIRST') && rules.indexOf(c) < 0) rules.push(c); });
-      if (why.bone && rules.indexOf('AXIAL_DUE') >= 0) rules[rules.indexOf('AXIAL_DUE')] = 'BONE_WEEK';
+      if (why.bone && rules.indexOf('AXIAL_DUE') >= 0) rules[rules.indexOf('AXIAL_DUE')] = lowerRelaxed(cfg) ? 'BONE_LEG_DAY' : 'BONE_WEEK';
       if (l.id === 'romanian-deadlift' && !l.sessions && index.sessions.some(x => x.exercises.some(e => isSmithHinge(index.info[e.id] || {})))) rules.push('SMITH_RDL_FREE_BAR');
       const item = { id: l.id, name: l.name, muscle: g, block: block || null, pattern: l.info.pattern,
                      movement: l.info.movement, equipment: l.info.equipment, sets: s,
                      prescription: rx, value: why.value, rules: rules,
-                     notes: rules.map(c => REASON_WORDS[c]).filter(Boolean),
+                     notes: noteWords(rules, failing),
                      reasons: [{ code: why.code, muscle: g, deficit: why.deficit }].concat(pick.reasons.map(c => ({ code: c }))),
                      reasonText: liftReasonText(l, g, why.deficit, state.muscles[g]), window: pick.win };
       items.push(item);
@@ -1075,7 +1243,21 @@
     const lowerDays = lastLower ? dnum(index.today) - dnum(lastLower) : 999;
     const bone = boneStatus(index, 7);
     const boneDue = bone.axial < 2;
-    if (!lighter && lowerDays >= lowerGapDays(cfg)) {
+    // Weekly or less: once due, legs are offered for two sessions per 7 days. Passing the first
+    // often means "next time"; after the second the offer is dropped, not owed. It comes back a
+    // week later, and the time goes to his priority muscles until then.
+    const lowerDue = lowerDays >= lowerGapDays(cfg);
+    let offerPassed = false, nextOffer = null;
+    if (lowerRelaxed(cfg)) {
+      const real = index.sessions.filter(x => !x.planned);
+      const due = lastLower ? dnum(lastLower) + lowerGapDays(cfg) : real.length ? dnum(real[0].date) : dnum(index.today);
+      const now = dnum(index.today);
+      const from = now < due ? due : due + 7 * Math.floor((now - due) / 7);
+      offerPassed = lowerDue && real.filter(x => dnum(x.date) >= from).length >= 2;
+      nextOffer = diso(offerPassed ? from + 7 : Math.max(now, due));
+    }
+    const lowerOffer = { status: !lowerDue ? 'notDue' : offerPassed ? 'passed' : 'due', daysSince: lastLower ? lowerDays : null, next: nextOffer };
+    if (!lighter && lowerDue && !offerPassed) {
       const need = LEG_MUSCLES.filter(g => state.muscles[g].target.aim > 0 && deficitNow(g) >= 1 && recovered(g))
         .sort((a, b) => deficitNow(b) / state.muscles[b].target.aim - deficitNow(a) / state.muscles[a].target.aim || (a < b ? -1 : 1));
       let pick = null, pg = null;
@@ -1097,7 +1279,7 @@
         // One accessory for the other leg muscle when it is still under its floor after the compound.
         const other = LEG_MUSCLES.filter(g => g !== pg && state.muscles[g].target.aim > 0 && deficitNow(g) >= 1 && recovered(g))[0];
         const acc = other && pickLift(other, state, index, cfg, model, { chosen: chosen, avoid: mod.avoid, accessoryOnly: true, template: template });
-        if (acc) addItem(acc, other, lb[0], 'legs', { code: 'LEGS_BELOW_FLOOR', deficit: deficitNow(other),
+        if (acc) addItem(acc, other, lowerRelaxed(cfg) ? lb[1] : lb[0], 'legs', { code: 'LEGS_BELOW_FLOOR', deficit: deficitNow(other),
           value: state.muscles[other].weight * (deficitNow(other) / state.muscles[other].target.aim) + 0.4 });
       }
     }
@@ -1111,6 +1293,7 @@
     // worth less today than another muscle with a staple ready.
     const maxLifts = lighter ? Math.min(4, cfg.maxLiftsPerSession) : cfg.maxLiftsPerSession;
     const quality = p => p.lift.recent >= 2 ? 1 : p.lift.sessions >= 3 ? 0.8 : 0.5;
+    let keepPassed = false;
     const fill = (ceilingOf, code) => {
       for (let guard = 0; guard < 30 && items.length < maxLifts; guard++) {
         const need = g => Math.max(0, ceilingOf(g) - credit[g]);
@@ -1119,13 +1302,13 @@
           .filter(g => !(lighter && state.muscles[g].kind !== 'priority'))
           .map(g => {
             const m = state.muscles[g], nth = (movementsFor[g] || []).length;
-            const pick = pickLift(g, state, index, cfg, model, { chosen: chosen, avoid: mod.avoid,
+            const pick = pickLift(g, state, index, cfg, model, { chosen: chosen, avoid: mod.avoid, keepPassed: keepPassed,
               preferCompound: nth === 0 && m.kind === 'priority', preferIsolation: nth > 0, avoidMovement: movementsFor[g] || [],
               noLower: true, template: template, flatThisWeek: flatThisWeek,
               inclineToday: items.some(it => it.movement === 'press-incline') });
             // Recovery: the fatigue still in the muscle against one session's worth of work.
             const rec = clamp(1 - (m.fatigue || 0) / cfg.perSessionMuscleCap, 0.2, 1);
-            const v = pick ? m.weight * (need(g) / m.target.aim) * rec * quality(pick) : 0;
+            const v = pick ? m.weight * (need(g) / m.target.aim) * rec * quality(pick) * (state.usualLifts && nth >= (state.usualLifts[g] || 99) ? cfg.habit.extraLift : 1) : 0;
             return { g: g, m: m, nth: nth, pick: pick, v: v };
           })
           // Maintenance never justifies a lift he has barely done: indirect work covers it.
@@ -1140,7 +1323,7 @@
         let sets = Math.round(want / inv);
         // A priority muscle wanting 5+ sets gets two lifts: split it rather than 6 sets of one.
         if (m.kind === 'priority' && nth === 0 && sets >= 5) sets = Math.ceil(sets / 2);
-        sets = clamp(sets, cfg.setsPerLift.min, cfg.setsPerLift.max);
+        sets = clamp(sets, cfg.setsPerLift.min, maxSets);
         addItem(pick, g, sets, null, { code: code || (m.kind === 'priority' ? 'PRIORITY_DEFICIT' : 'MAINTENANCE_DEFICIT'), deficit: need(g), value: v });
       }
     };
@@ -1148,13 +1331,22 @@
     // (b2) A short day: if the session is under 60% of the time budget, priority muscles that
     // are recovered may be filled past their aim by up to two volume steps (never past max).
     const minutesNow = () => cfg.timing.warmupMin + items.reduce((s, it) => s + itemMinutes(it, cfg), 0);
-    if (!lighter && minutesNow() < 0.6 * cfg.sessionMinutes)
+    // Legs weekly or less leave time free on the other days: priority muscles get it sooner.
+    const roomy = lowerRelaxed(cfg) && !items.some(it => it.block === 'legs') ? 0.75 : 0.6;
+    if (!lighter && minutesNow() < roomy * cfg.sessionMinutes)
       fill(g => state.muscles[g].kind === 'priority' ? Math.min(state.muscles[g].target.max, state.muscles[g].target.aim + 2 * cfg.volumeStep) : state.muscles[g].target.aim, 'PRIORITY_TOP_UP');
     // (b3) Still short (the priority muscles were trained yesterday, say): recovered
     // maintenance muscles may go up to two volume steps past their floor (never past max),
     // with lifts he already knows. A short day then trains what is ready instead of ending.
     if (!lighter && minutesNow() < 0.6 * cfg.sessionMinutes)
       fill(g => state.muscles[g].kind === 'maintenance' ? Math.min(state.muscles[g].target.max, state.muscles[g].target.aim + 2 * cfg.volumeStep) : 0, 'SHORT_DAY_TOP_UP');
+
+    // (b4) Under two lifts because the ones he likes are too recent: a lift he usually skips beats
+    // an empty session.
+    if (!lighter && items.length < 2) {
+      keepPassed = true;
+      fill(g => state.muscles[g].kind === 'priority' ? state.muscles[g].target.aim : 0);
+    }
 
     // (c) Order: leg block, then compounds, then isolations; inside each, by value.
     // The lower compound always opens the session, then its accessory, then upper compounds.
@@ -1189,7 +1381,7 @@
     return { date: index.today, rest: false, lighter: lighter, items: items, minutes: Math.round(total()),
              budget: cfg.sessionMinutes, dropped: dropped, muscles: muscles, notes: notes,
              legBlock: items.some(it => it.block === 'legs'), bone: bone,
-             lowerDue: lowerDays >= lowerGapDays(cfg), daysSinceLower: lowerDays === 999 ? null : lowerDays };
+             failure: failing, lowerDue: lowerDue && !offerPassed, lowerOffer: lowerOffer, daysSinceLower: lowerDays === 999 ? null : lowerDays };
   }
 
   // Plan changes the card lists: compare a planned list (calendar) with the generated one.
@@ -1198,7 +1390,8 @@
     const out = [];
     (plannedIds || []).forEach(id => { if (gen.indexOf(id) < 0) out.push({ kind: 'skip', id: id, why: (readinessOut && readinessOut.modifiers.avoid[id]) || 'NOT_SELECTED' }); });
     (session.items || []).forEach(it => { if ((plannedIds || []).indexOf(it.id) < 0) out.push({ kind: 'add', id: it.id, name: it.name, text: it.prescription.text, block: it.block }); });
-    if (readinessOut && readinessOut.modifiers.rirExtra > 0) {
+    if (session.failure && readinessOut && readinessOut.modifiers.setsDelta < 0) out.push({ kind: 'cap', text: 'one set fewer per lift' });
+    else if (readinessOut && readinessOut.modifiers.rirExtra > 0) {
       const comp = session.items.filter(i => i.pattern === 'compound')[0];
       const iso = session.items[0];
       if (comp) out.push({ kind: 'cap', text: 'compounds at ' + comp.prescription.rirCap + ' reps in reserve' });
@@ -1342,6 +1535,7 @@
     if (!l || !l.info.primary) return [];
     const item = o.item || null;
     const candOpts = {
+      keepPassed: true,
       avoid: (ctx.readiness && ctx.readiness.modifiers.avoid) || {},
       chosen: o.chosen || undefined,
       inclineToday: o.inclineToday,
@@ -1379,6 +1573,7 @@
     const cfg = resolveConfig(config);
     const days = (opts && opts.days) || 21;
     const from = addDays(index.today, -days);
+    const failing = !!(state.failure && state.failure.on);
     const out = {}, aims = Object.assign({}, cfg.volumeAims);
     MUSCLES.forEach(g => {
       const m = state.muscles[g];
@@ -1389,7 +1584,7 @@
       lifts.forEach(l => (index.byLift[l.id] || []).filter(h => !h.planned && h.date >= from).forEach(h => {
         const f = dropoffOf(h.sets, h.rir);
         if (!f) return;
-        sess++; if (f.flag === 'high') highDrop++;
+        sess++; if (failing ? f.rawDropoff > cfg.failure.dropoffHigh : f.flag === 'high') highDrop++;
       }));
       const reg = lifts.filter(l => l.verdict === 'regressing').length;
       const prog = lifts.filter(l => l.verdict === 'progressing').length;
@@ -1546,7 +1741,7 @@
     return {
       date: readinessOut.date,
       advised: {
-        answer: readinessOut.answer, lighter: !!readinessOut.lighter,
+        answer: readinessOut.answer, toFailure: !!(session && session.failure), lighter: !!readinessOut.lighter,
         codes: readinessOut.reasons.map(r => r.code),
         lifts: (session && session.items || []).map(it => ({ id: it.id, muscle: it.muscle, sets: it.sets,
                  kg: it.prescription.kg, reps: it.prescription.reps, rirCap: it.prescription.rirCap })),
@@ -1588,7 +1783,7 @@
       const muscleOverlap = mu ? mi / mu : null;
       const followed = rec.advised.answer === 'rest' ? !trained
         : !trained ? null
-          : (muscleOverlap != null && muscleOverlap >= 0.5) && (rec.advised.answer !== 'pull_back' || (capOk != null && capOk >= 0.5));
+          : (muscleOverlap != null && muscleOverlap >= 0.5) && (rec.advised.answer !== 'pull_back' || rec.advised.toFailure || (capOk != null && capOk >= 0.5));
       const drops = s ? s.exercises.map(x => dropoffOf(x.sets, x.rir)).filter(f => f).map(f => f.rawDropoff) : [];
       const pr = prByDate[rec.date] || { n: 0, pr: 0 };
       return Object.assign({}, rec, { actual: { trained: trained, lifts: ids, muscles: actMus, rirAtLeast1Share: capOk },
@@ -1673,7 +1868,13 @@
     const loggedLegs = legs.map(m => m.daysSince).filter(d => d != null);
     const legDays = loggedLegs.length ? Math.min.apply(null, loggedLegs) : null;
     LEG_MUSCLES.forEach(g => { seen[g] = 1; });
-    row('Legs', legDays, lowerGapDays(cfg), r1(legs.reduce((a, m) => a + m.deficit, 0)));
+    const legBehind = r1(legs.reduce((a, m) => a + m.deficit, 0));
+    if (lowerRelaxed(cfg)) {
+      // Legs once a week or less: up to two weeks (three when fortnightly) is on plan, not behind.
+      const late = legDays == null || legDays > lowerGapDays(cfg) + 7;
+      row('Legs', legDays, legs[0].minGap, late ? legBehind : 0);
+      if (!late && legDays >= 4) rows[rows.length - 1].tone = 'ok';
+    } else row('Legs', legDays, lowerGapDays(cfg), legBehind);
     MUSCLES.forEach(g => {
       const m = state.muscles[g];
       if (seen[g] || m.kind === 'none' || !(m.deficit >= 1)) return;
@@ -1688,8 +1889,11 @@
     const l = ctx.state.lifts[altId];
     if (!l) return null;
     const isLeg = item.block === 'legs';
-    const rirCap = isLegExtension(l.info) ? Math.max(item.prescription.rirCap, 2) : item.prescription.rirCap;
-    const raw = prescribe(l, cfg, rirCap, item.sets, isLeg);
+    const failing = !!item.prescription.failureStyle;
+    const extra = failing && ctx.readiness && ctx.readiness.modifiers ? ctx.readiness.modifiers.rirExtra : 0;
+    const rirCap = failing ? effortCap(l.info, isLeg, cfg, extra, true)
+      : isLegExtension(l.info) ? Math.max(item.prescription.rirCap, 2) : item.prescription.rirCap;
+    const raw = prescribe(l, cfg, rirCap, item.sets, isLeg, failing);
     const safe = ctx.index ? applyRules(l, raw, cfg, ctx.index, { lowerSlot: isLeg }) : { rx: raw, codes: [] };
     const rules = safe.codes.slice();
     if (isLegExtension(l.info)) rules.push('KNEE_EXT_2_SHORT');
@@ -1700,7 +1904,7 @@
       id: l.id, name: l.name, pattern: l.info.pattern, movement: l.info.movement,
       equipment: l.info.equipment, prescription: safe.rx,
       rules: rules,
-      notes: rules.map(c => REASON_WORDS[c]).filter(Boolean),
+      notes: noteWords(rules, failing),
       window: ctx.model ? effectiveWindow(ctx.model, cfg, l.id, l.info.primary) : item.window,
       swappedFrom: { id: item.id, name: item.name },
       reasonText: `swapped in for ${item.name}; ` + liftReasonText(l, item.muscle, null, ctx.state.muscles[item.muscle])
@@ -1719,6 +1923,7 @@
     prEvents: prEvents, rateTable: rateTable, learnFloor: learnFloor, recoveryModel: recoveryModel,
     effectiveWindow: effectiveWindow, LIFT_BINS: LIFT_BINS, SESSION_BINS: SESSION_BINS, MUSCLE_BINS: MUSCLE_BINS,
     targetFor: targetFor, weekState: weekState, readiness: readiness, generateSession: generateSession,
+    failureStyle: failureStyle, habitOf: habitOf, usualLifts: usualLifts,
     prescribe: prescribe, fatigueSignals: fatigueSignals, planChanges: planChanges, planToday: planToday,
     chooseTrainingDays: chooseTrainingDays, planWeek: planWeek, alternatives: alternatives,
     adjustVolume: adjustVolume, linkCandidates: linkCandidates, linkAlias: linkAlias, resolveCalendarName: resolveCalendarName, liftHistory: liftHistory, AUTO_LINK_MIN: AUTO_LINK_MIN, nudgeRecord: nudgeRecord, scoreNudges: scoreNudges,

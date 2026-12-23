@@ -2126,6 +2126,42 @@ group('mealRows — repeated time-of-day labels, estimate threshold');
 
 
 // ---- future-date lock & sync-safe date shift / gap collapse ----
+group('mealUnits / rankMeals — past meals, ready to log again');
+(() => {
+  const at = (d, hhmm) => new Date(Date.parse(d + 'T' + hhmm + ':00Z') - 300 * 60000).toISOString();
+  const e = (d, t, name, grams, partOf, said) => Object.assign({ name, grams, loggedAt: at(d, t), base: { kcal: 100 } }, partOf ? { partOf } : {}, said ? { match: { said } } : {});
+  const days = [
+    { date: '2026-12-01', ledger: [e('2026-12-01', '08:00', 'Milk, whole', 100, 'chai'), e('2026-12-01', '08:00', 'Sugar, NFS', 8, 'chai'), e('2026-12-01', '14:00', 'Chapati, made without fat', 90, '', 'roti')] },
+    { date: '2026-12-02', ledger: [e('2026-12-02', '08:10', 'Milk, whole', 120, 'chai'), e('2026-12-02', '08:10', 'Sugar, NFS', 9, 'chai'), e('2026-12-02', '14:05', 'Chapati, made without fat', 110, '', 'roti'), e('2026-12-02', '20:00', 'Vegetable oil, NFS', 10)] },
+    { date: '2026-12-03', ledger: [{ name: 'Imported day', grams: 100, source: 'import' }] }
+  ];
+  const u = C.mealUnits(days);
+  const names = (o) => C.rankMeals(u, Object.assign({ date: '2026-12-03', minutes: 8 * 60 }, o)).map(x => x.name);
+  check('a dish is one unit; oil alone and imports are none', u.length === 2, JSON.stringify(u.map(x => x.name)));
+  check('the latest amounts are offered', u.filter(x => x.name === 'chai')[0].items.map(i => i.grams).join(',') === '120,9');
+  check('morning offers chai first', names({})[0] === 'chai');
+  check('afternoon offers the roti first', names({ minutes: 14 * 60 })[0] === 'Roti');
+  check('typing what was typed before finds it', names({ query: 'rot' }).length === 1);
+  check('a count does not break the search', names({ query: '2 roti' }).length === 1);
+  check('no match is an empty list', names({ query: 'pizza' }).length === 0);
+  check('something logged today drops back', (() => {
+    const v = C.mealUnits(days.concat([{ date: '2026-12-04', ledger: [e('2026-12-04', '08:00', 'Milk, whole', 100, 'chai'), e('2026-12-04', '08:00', 'Sugar, NFS', 8, 'chai')] }]));
+    const s = C.rankMeals(v, { date: '2026-12-04', minutes: 13 * 60 }); return s[0].name === 'Roti'; })());
+  check('one word, two records: offered once', C.rankMeals(C.mealUnits(days.concat([{ date: '2026-12-02', ledger: [e('2026-12-02', '21:00', 'Roti, wholemeal', 80, '', 'roti')] }])), { date: '2026-12-03', minutes: 840, query: 'roti' }).length === 1);
+})();
+
+group('loadStep / weighInSummary');
+(() => {
+  check('step follows the loads used', C.loadStep([50, 55, 60, 55]) === 5 && C.loadStep([10, 12, 14, 16]) === 2);
+  check('too little to go on is 2.5', C.loadStep([60]) === 2.5 && C.loadStep([]) === 2.5 && C.loadStep([60, 60.2, 60.4]) === 2.5);
+  const s = [['12-01', 72], ['12-03', 72.4], ['12-09', 72.8], ['12-12', 73.2]].map(x => ({ date: '2026-' + x[0], kg: x[1] }));
+  const w = C.weighInSummary(s, '2026-12-12');
+  check('week against week', Math.abs(w.avg - 73) < 1e-9 && Math.abs(w.prevAvg - 72.2) < 1e-9 && w.change != null, JSON.stringify(w));
+  check('today and the one before', w.today === 73.2 && w.last.kg === 72.8);
+  check('one reading a week makes no claim', C.weighInSummary(s.slice(0, 3), '2026-12-09').change === null);
+  check('nothing logged reads as null', C.weighInSummary([], '2026-12-12') === null);
+})();
+
 group('parseWorkout — says when numbers were skipped');
 (() => {
   const P = t => C.parseWorkout(t, []);

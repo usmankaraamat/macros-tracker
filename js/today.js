@@ -456,7 +456,7 @@ async function editEntryGrams(i){
 // Typed-but-unsaved text in the Logs forms and the set editor. A re-render rebuilds those fields
 // from storage, and a background sync re-renders by itself, so tape readings vanished half-way
 // through a set. Anything typed is marked, carried across a render of the same day, then restored.
-const DRAFT_FIELDS = '#wIn, #measureForm input, #liftSession .lift-edit-in';
+const DRAFT_FIELDS = '#wIn, #measureForm input, #liftSession .lift-edit-in, #qsKg, #qsReps';
 let _draftDay = null;
 document.addEventListener('input', ev=>{
   if (ev.target.matches && ev.target.matches(DRAFT_FIELDS)) ev.target.dataset.draft = '1';
@@ -526,18 +526,12 @@ function renderToday(){
   renderMicros(t);
   renderSuppToday();
   renderMoreHint();
+  _mealUnits = null;         // the ledger may have changed; rebuilt when next needed
   renderLedgerTable();
-  renderFrequents();
+  renderSuggestions();
   renderTemplates();
 }
 
-// ---- REPEATS: what you have eaten before, offered as one tap -----------------
-// Mined as MEALS, not ingredients. Decomposition means the raw ledger is full of
-// "Sugar, NFS" and "Vegetable oil, NFS" — real rows, but nothing anyone wants to
-// repeat. LedgerCore.mineRepeats regroups each day by dish first, and drops bulk
-// import rows, which otherwise take the top slot with a whole day's calories
-// wearing a food's name.
-function repeatUnits(n){ return LedgerCore.mineRepeats(allDays(true), {limit: n}); }
 
 // The offline library is an index over data Eatify already keeps. It stores no
 // duplicate meal payload: saved usuals lead as pinned entries, then every distinct
@@ -680,26 +674,55 @@ async function logRepeat(u){
         stampSyncMeta(targetDate); scheduleSync();
       }
     } });
+  return true;
 }
 
-let _freqTop = [];
-function renderFrequents(){
-  const wrap = document.getElementById('freqChips');
-  _freqTop = repeatUnits(6);
-  // Don't duplicate the exact same repeat chips already shown inside the empty Meals card.
-  if (!_freqTop.length || !ledger.length){ wrap.hidden = true; wrap.innerHTML=''; syncAddPanel(); return; }
-  wrap.hidden = false;
-  syncAddPanel();
-  wrap.innerHTML = _freqTop.map((u,i)=> repeatChipHTML(u, 'data-n', i)).join('');
-  wrap.querySelectorAll('[data-n]').forEach(ch=>{
-    ch.onclick = ()=> logRepeat(_freqTop[+ch.dataset.n]);
-  });
+// ---- PAST MEALS, above the composer -------------------------------------------
+// Most of what gets logged has been logged before, so the row above the text box offers it: by
+// time of day when the box is empty, by what is being typed otherwise ("ro" finds the roti). A
+// tap opens the weigh sheet with last time's amounts. No AI call, and it works offline.
+let _mealUnits = null, _suggested = [];
+function mealUnitsNow(){
+  return _mealUnits || (_mealUnits = LedgerCore.mealUnits(allDays(true), { tzOffsetMin: tzOffsetMin() }));
 }
+function suggestMeals(query, limit){
+  const now = new Date(Date.now() + tzOffsetMin()*60000);
+  return LedgerCore.rankMeals(mealUnitsNow(), { date: VIEW_DATE, query, limit,
+    minutes: VIEW_DATE === ACTIVE_DATE ? now.getUTCHours()*60 + now.getUTCMinutes() : null });
+}
+// Several foods can be typed in one go; the last one, after the comma or "and", is being typed now.
+const SEGMENT = /(?:[,;+&\n]|\band\b|\bwith\b)(?![\s\S]*(?:[,;+&\n]|\band\b|\bwith\b))/i;
+function typedSegment(){
+  const text = document.getElementById('nlInput').value, m = SEGMENT.exec(text);
+  const at = m ? m.index + m[0].length : 0;
+  return { head: m ? text.slice(0, m.index) : '', tail: text.slice(at).trim() };
+}
+function renderSuggestions(){
+  const row = document.getElementById('suggestRow');
+  const { tail } = typedSegment();
+  const typing = !!document.getElementById('nlInput').value.trim();
+  const busy = pending.length || mealPhotoB64 || !document.getElementById('parseStatus').hidden;
+  _suggested = busy || tail.length > 40 || (typing && !tail) ? [] : suggestMeals(tail, 8);
+  row.hidden = !_suggested.length;
+  row.innerHTML = _suggested.map((u,i)=>{
+    const kcal = Math.round(u.items.reduce((a,e)=> a + (+e.kcal || 0), 0));
+    return `<button type="button" class="chip" data-sg="${i}"><span>${escapeHtml(u.name)}</span>${kcal ? ` <small>${kcal}</small>` : ''}</button>`;
+  }).join('');
+  row.scrollLeft = 0;
+}
+document.getElementById('suggestRow').addEventListener('click', async ev=>{
+  const b = ev.target.closest('[data-sg]'); if (!b) return;
+  const inp = document.getElementById('nlInput'), { head } = typedSegment(), typed = inp.value;
+  if (!(await logRepeat(_suggested[+b.dataset.sg]))) return;
+  if (inp.value === typed && typed){ inp.value = head.trim(); autoGrow(); }   // only the part that was logged
+  renderSuggestions();
+});
+document.getElementById('nlInput').addEventListener('input', renderSuggestions);
 
 // ---- EMPTY-STATE ONE-TAP CHIPS: the fastest path to logging a repeat meal ----
 let _emptyTop = [];
 function emptyLedgerCell(){
-  _emptyTop = repeatUnits(6);
+  _emptyTop = suggestMeals('', 6);
   if (!_emptyTop.length){
     return `<div class="empty-chips">
       <div class="ec-hint">Nothing logged yet. Describe a meal below, or snap a photo of it —
