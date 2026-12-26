@@ -2401,6 +2401,63 @@ group('Regression fixes — sync clears, parser, pins, repeats, goal, fatigue, t
     JSON.stringify(gapMerged.days));
 })();
 
+// ---- Common foods, top gram presets & local fast-path meal parsing ----
+(function () {
+  const C = LedgerCore;
+  const riceBase = { kcal: 130, p: 2.7, f: 0.3, c: 28.2 };
+  const chkBase = { kcal: 165, p: 31, f: 3.6, c: 0 };
+  const oilBase = { kcal: 884, p: 0, f: 100, c: 0 };
+  const sugarBase = { kcal: 387, p: 0, f: 0, c: 100 };
+  const days = [
+    { date: '2026-11-26', ledger: [
+      { name: 'Rice, white, cooked, as ingredient', grams: 200, base: riceBase, source: 'USDA', match: { said: 'rice' } },
+      { name: 'Vegetable oil, NFS', grams: 15, base: oilBase, source: 'USDA' },
+      { name: 'Sugar, NFS', grams: 10, base: sugarBase, source: 'USDA' },
+      { name: 'Gemini import', grams: 500, base: riceBase, source: 'import' }
+    ]},
+    { date: '2026-11-25', ledger: [
+      { name: 'Rice, white, cooked, as ingredient', grams: 250, base: riceBase, source: 'USDA' },
+      { name: 'Vegetable oil, NFS', grams: 20, base: oilBase, source: 'USDA' },
+      { name: 'Chicken, broilers or fryers, breast, meat only, cooked, stewed', grams: 150, base: chkBase, source: 'USDA', match: { said: 'chicken breast' } }
+    ]},
+    { date: '2026-11-24', ledger: [
+      { name: 'Rice, white, cooked, as ingredient', grams: 200, base: riceBase, source: 'USDA' },
+      { name: 'Rice, white, cooked, as ingredient', grams: 300, base: riceBase, source: 'USDA' },
+      { name: 'Rice, white, cooked, as ingredient', grams: 180, base: riceBase, source: 'USDA' },
+      { name: 'Vegetable oil, NFS', grams: 20, base: oilBase, source: 'USDA' }
+    ]}
+  ];
+  const freqs = C.frequentFoods(days, { limit: 10, asOf: '2026-11-26' });
+  const names = freqs.map(f => f.fullName);
+  check('frequentFoods includes oil and sugar', names.includes('Vegetable oil, NFS') && names.includes('Sugar, NFS'), names.join(' | '));
+  check('frequentFoods excludes import rows', !names.includes('Gemini import'), names.join(' | '));
+  const riceFreq = freqs.find(f => f.fullName.startsWith('Rice, white'));
+  check('frequentFoods includes topGrams ordered by frequency', riceFreq && riceFreq.topGrams[0] === 200 && riceFreq.topGrams.length === 3, JSON.stringify(riceFreq && riceFreq.topGrams));
+
+  const tg = C.topGramsFor(days, 'Rice, white, cooked, as ingredient', 3);
+  check('topGramsFor returns top 3 distinct weights with most frequent first', tg.length === 3 && tg[0] === 200 && tg.includes(250), JSON.stringify(tg));
+
+  const q1 = C.parseQuickFoodSegment('250g rice');
+  const q2 = C.parseQuickFoodSegment('rice 250g');
+  const q3 = C.parseQuickFoodSegment('150 chicken');
+  const q4 = C.parseQuickFoodSegment('2 roti');
+  const q5 = C.parseQuickFoodSegment('20ml oil');
+  check('parseQuickFoodSegment parses leading unit', q1.grams === 250 && q1.query === 'rice' && q1.weighed === true, JSON.stringify(q1));
+  check('parseQuickFoodSegment parses trailing unit', q2.grams === 250 && q2.query === 'rice' && q2.weighed === true, JSON.stringify(q2));
+  check('parseQuickFoodSegment parses bare number >= 10', q3.grams === 150 && q3.query === 'chicken', JSON.stringify(q3));
+  check('parseQuickFoodSegment leaves small bare count untouched', q4.grams === null && q4.query === '2 roti' && q4.weighed === false, JSON.stringify(q4));
+  check('parseQuickFoodSegment parses ml unit', q5.grams === 20 && q5.query === 'oil', JSON.stringify(q5));
+
+  const cat = freqs.map(f => ({ name: f.name, fullName: f.fullName, base: f.items[0].base, source: f.items[0].source, words: f.words, count: f.count }));
+  const fast = C.parseLocalMeal('200g rice, 150g chicken, 20g oil', cat);
+  check('parseLocalMeal resolves known weighed meal locally',
+    Array.isArray(fast) && fast.length === 3 && fast[0].grams === 200 && fast[1].grams === 150 && fast[2].grams === 20 && fast.every(x => x.weighed),
+    JSON.stringify(fast));
+  check('parseLocalMeal returns null for descriptive or unknown meal',
+    C.parseLocalMeal('2 rotis and haleem', cat) === null && C.parseLocalMeal('200g pizza', cat) === null,
+    'expected null');
+})();
+
 // ---- summary ----
 const sum = document.getElementById('summary');
 sum.className = failed === 0 ? 'allpass' : 'anyfail';

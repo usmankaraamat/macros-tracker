@@ -319,6 +319,185 @@
       .slice(0, o.limit > 0 ? o.limit : 6).map(x => x.u);
   }
 
+  // ---- Common foods, top gram presets & local fast-path meal parsing --------
+  // Top distinct rounded gram weights for one food name, ordered by frequency (ties by recency).
+  function topGramsFor(days, foodName, limit) {
+    const target = normMealText(foodName), lim = limit > 0 ? limit : 3;
+    if (!target) return [];
+    const recent = (days || []).slice().sort((a, b) => a.date < b.date ? 1 : -1).slice(0, 180);
+    const counts = {}, firstSeen = {};
+    let seq = 0, lastG = null;
+    recent.forEach(d => (d.ledger || []).forEach(e => {
+      if (!e || !e.name || e.source === 'import' || !(+e.grams > 0)) return;
+      if (normMealText(e.name) !== target) return;
+      const g = Math.round(+e.grams);
+      if (g <= 0) return;
+      if (lastG == null) lastG = g;
+      counts[g] = (counts[g] || 0) + 1;
+      if (firstSeen[g] == null) firstSeen[g] = seq++;
+    }));
+    const out = Object.keys(counts).map(Number)
+      .sort((a, b) => counts[b] - counts[a] || firstSeen[a] - firstSeen[b])
+      .slice(0, lim);
+    if (lastG != null && out.indexOf(lastG) < 0) {
+      if (out.length < lim) out.push(lastG);
+      else if (out.length && counts[out[out.length - 1]] <= 1) out[out.length - 1] = lastG;
+    }
+    return out;
+  }
+
+  // Restores common single-ingredient staples (including oil, sugar, ghee, milk, rice, chicken)
+  // ranked by recency-weighted frequency. Does NOT filter out NOT_A_MEAL.
+  function frequentFoods(days, opts) {
+    const o = opts || {}, lim = o.limit > 0 ? o.limit : 12, maxDays = o.maxDays > 0 ? o.maxDays : 180;
+    const sorted = (days || []).slice().sort((a, b) => a.date < b.date ? 1 : -1).slice(0, maxDays);
+    if (!sorted.length) return [];
+    const asOfMs = Date.parse(o.asOf || sorted[0].date);
+    const map = {};
+    let seq = 0;
+    sorted.forEach(d => {
+      const dMs = Date.parse(d.date);
+      const age = (Number.isFinite(asOfMs) && Number.isFinite(dMs)) ? Math.max(0, (asOfMs - dMs) / 86400000) : 0;
+      const w = 0.35 + 0.65 * Math.exp(-age / 30);
+      (d.ledger || []).forEach(e => {
+        if (!e || !e.name || e.source === 'import' || !(+e.grams > 0)) return;
+        const k = normMealText(e.name);
+        if (!k) return;
+        let rec = map[k];
+        if (!rec) {
+          rec = map[k] = { key: k, fullName: e.name, last: e, count: 0, score: 0, gramCounts: {}, gramFirst: {}, lastG: null, words: {} };
+        }
+        rec.count++;
+        rec.score += w;
+        const g = Math.round(+e.grams);
+        if (g > 0) {
+          if (rec.lastG == null) rec.lastG = g;
+          rec.gramCounts[g] = (rec.gramCounts[g] || 0) + 1;
+          if (rec.gramFirst[g] == null) rec.gramFirst[g] = seq++;
+        }
+        if (e.match && e.match.said) rec.words[normMealText(e.match.said)] = 1;
+      });
+    });
+    const list = Object.keys(map).map(k => map[k])
+      .sort((a, b) => b.score - a.score || b.count - a.count || (a.fullName < b.fullName ? -1 : 1));
+    // Build readable display names; disambiguate when two distinct foods share a shortFoodName.
+    const cleanFull = s => String(s || '').replace(/\s*\([^)]*\)/g, '').replace(/,\s*nfs$/i, '').replace(/\s+/g, ' ').trim();
+    const shortNames = list.map(r => shortFoodName(r.fullName) || cleanFull(r.fullName));
+    const nameFreq = {};
+    shortNames.forEach(n => { const nk = normMealText(n); nameFreq[nk] = (nameFreq[nk] || 0) + 1; });
+    const topFromHist = r => {
+      const top = Object.keys(r.gramCounts).map(Number)
+        .sort((a, b) => r.gramCounts[b] - r.gramCounts[a] || r.gramFirst[a] - r.gramFirst[b])
+        .slice(0, 3);
+      if (r.lastG != null && top.indexOf(r.lastG) < 0) {
+        if (top.length < 3) top.push(r.lastG);
+        else if (top.length && r.gramCounts[top[top.length - 1]] <= 1) top[top.length - 1] = r.lastG;
+      }
+      return top;
+    };
+    return list.slice(0, lim).map((r, i) => {
+      let display = shortNames[i];
+      if (nameFreq[normMealText(display)] > 1) {
+        const segs = cleanFull(r.fullName).split(',').map(s => s.trim()).filter(Boolean);
+        display = segs.slice(0, Math.min(3, segs.length)).join(', ') || display;
+      }
+      return {
+        name: display,
+        fullName: r.fullName,
+        kind: 'food',
+        items: [r.last],
+        count: r.count,
+        topGrams: topFromHist(r),
+        words: Object.keys(r.words)
+      };
+    });
+  }
+
+  // Extract an explicit gram weight from one typed segment ("250g rice", "rice 250", "20ml oil").
+  // Bare numbers without a unit only count when >= 10 so "2 roti" / "3 eggs" stay descriptive.
+  function parseQuickFoodSegment(text) {
+    const raw = String(text == null ? '' : text).trim();
+    if (!raw) return { query: '', grams: null, weighed: false };
+    const cleanQ = s => s.replace(/^[\s,.:;\-]+|[\s,.:;\-]+$/g, '').replace(/\s+/g, ' ').trim();
+    let m;
+    // Leading number + explicit unit: "250g rice", "20 ml oil"
+    if ((m = /^(\d+(?:\.\d+)?)\s*(?:g|gm|gms|gram|grams|ml)\b\s*(.*)$/i.exec(raw))) {
+      const g = +m[1];
+      if (g >= 1) return { query: cleanQ(m[2]), grams: g, weighed: true };
+    }
+    // Trailing number + explicit unit: "rice 250g", "olive oil 15 ml"
+    if ((m = /^(.*?)\s+(\d+(?:\.\d+)?)\s*(?:g|gm|gms|gram|grams|ml)$/i.exec(raw))) {
+      const g = +m[2];
+      if (g >= 1) return { query: cleanQ(m[1]), grams: g, weighed: true };
+    }
+    // Leading bare number >= 10: "150 chicken", "200 rice"
+    if ((m = /^(\d+(?:\.\d+)?)\s+(.+)$/.exec(raw))) {
+      const g = +m[1];
+      if (g >= 10 && !/^(?:roti|rotis|chapati|chapatis|naan|paratha|parathas|egg|eggs|slice|slices|cup|cups|tbsp|tsp|piece|pieces|pcs)\b/i.test(m[2].trim())) {
+        return { query: cleanQ(m[2]), grams: g, weighed: true };
+      }
+    }
+    // Trailing bare number >= 10: "rice 250", "milk 100"
+    if ((m = /^(.+?)\s+(\d+(?:\.\d+)?)$/.exec(raw))) {
+      const g = +m[2];
+      if (g >= 10) return { query: cleanQ(m[1]), grams: g, weighed: true };
+    }
+    return { query: cleanQ(raw), grams: null, weighed: false };
+  }
+
+  // Deterministic local fast-path before AI. Resolves "200g rice, 150g chicken, 20g oil"
+  // only when EVERY segment has an explicit gram weight and matches a known local food.
+  function parseLocalMeal(text, catalog) {
+    const raw = String(text == null ? '' : text).trim();
+    if (!raw || !Array.isArray(catalog) || !catalog.length) return null;
+    const segs = raw.split(/[,;+&\n]|\band\b|\bwith\b/i).map(s => s.trim()).filter(Boolean);
+    if (!segs.length) return null;
+    const out = [];
+    for (let i = 0; i < segs.length; i++) {
+      const parsed = parseQuickFoodSegment(segs[i]);
+      if (!(parsed.grams > 0) || !parsed.query) return null;
+      const qn = normMealText(parsed.query);
+      const qWords = qn.split(' ').filter(Boolean);
+      if (!qWords.length) return null;
+      const stateMatch = /\b(raw|dry|uncooked|cooked|boiled)\b/i.exec(parsed.query);
+      const prep = stateMatch ? { state: /raw|dry|uncooked/i.test(stateMatch[1]) ? 'raw' : 'cooked' } : {};
+      let best = null, bestScore = 0, bestCount = -1, tied = false;
+      for (let j = 0; j < catalog.length; j++) {
+        const c = catalog[j];
+        if (!c) continue;
+        const base = c.base || (c.items && c.items.length === 1 && c.items[0].base);
+        const fullName = c.fullName || c.name || (c.items && c.items.length === 1 && c.items[0].name) || '';
+        const name = c.name || fullName;
+        if (!base || !fullName) continue;
+        if (stateMatch && prepIssue(fullName, parsed.query, prep)) continue;
+        const nNorm = normMealText(name), fNorm = normMealText(fullName);
+        const wordsArr = Array.isArray(c.words) ? c.words.map(normMealText).filter(Boolean) : [];
+        let score = 0;
+        if (qn === nNorm || qn === fNorm || wordsArr.indexOf(qn) >= 0) score = 3;
+        else {
+          const allTokens = s => normMealText(s).split(' ').filter(Boolean);
+          const nToks = allTokens(name), wToks = allTokens(wordsArr.join(' ')), fToks = allTokens(fullName);
+          const startsAll = toks => qWords.every(w => toks.some(t => t.startsWith(w)));
+          if (startsAll(nToks) || (wToks.length && startsAll(wToks))) score = 2;
+          else if (startsAll(fToks)) score = 1;
+        }
+        if (!score) continue;
+        const cnt = +c.count || 0;
+        if (score > bestScore || (score === bestScore && cnt > bestCount)) {
+          tied = score === bestScore && best && normMealText(best.fullName) !== fNorm && bestCount === cnt;
+          best = { fullName, base, source: c.source || (c.items && c.items[0] && c.items[0].source) || 'DB' };
+          bestScore = score;
+          bestCount = cnt;
+        } else if (score === bestScore && best && normMealText(best.fullName) !== fNorm && cnt === bestCount) {
+          tied = true;
+        }
+      }
+      if (!best || (tied && bestScore < 3)) return null;
+      out.push({ name: best.fullName, said: parsed.query, grams: parsed.grams, weighed: true, base: best.base, source: best.source });
+    }
+    return out.length ? out : null;
+  }
+
   // ---- Meals: a day's entries, grouped the way you actually ate ---------------
   // The ledger is one row per ingredient, which is right for the arithmetic and tiring to
   // read: a 21-entry day is really five or six sittings. A MEAL is a run of consecutive
@@ -3615,7 +3794,7 @@
 
   return {
     addDaysISO, daysBetween, storageLevel, mergeCatalogBackup, canCloseDay, dayHasUserData, dayRecordCounts, detectDateShift, buildShiftPlan, buildCompactPlan, applyDateShift,
-    nutrientsFrom, resolvePTarget, capGrams, computeEntry, mineRepeats, mealUnits, rankMeals, loadStep, weighInSummary, gaugeGeometry, gaugeFrac, gaugePoint, gaugeArc, gaugePaceTick, GAUGE_HEADROOM, groupMeals, mealRows, mealTimeLabel, shortFoodName, MEAL_GAP_MIN, macrosComplete,
+    nutrientsFrom, resolvePTarget, capGrams, computeEntry, mineRepeats, mealUnits, rankMeals, topGramsFor, frequentFoods, parseQuickFoodSegment, parseLocalMeal, loadStep, weighInSummary, gaugeGeometry, gaugeFrac, gaugePoint, gaugeArc, gaugePaceTick, GAUGE_HEADROOM, groupMeals, mealRows, mealTimeLabel, shortFoodName, MEAL_GAP_MIN, macrosComplete,
     corridorDrift, DRIFT_MIN_DAYS, singularise,
     completeMacros, macroKcal, KCAL_PER_G,
     solveFridge, budgetCombos, scoreFood, rankFoods, defaultSelection, proteinFix, weightTrend, robustWeightTrend,

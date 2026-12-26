@@ -81,7 +81,7 @@ async function syncNow(){
         localStorage.setItem('ledger_targets', JSON.stringify(remote.targets));
         if (remote.pen) localStorage.setItem('ledger_pen', JSON.stringify(remote.pen));
         setKey('ledger_targets_updated', remote.tUpdated);
-        loadTargets(); initFoods();
+        loadTargets(); if (typeof applyPins === 'function') applyPins(); initFoods();
         if(typeof resetTernToDefaults==='function')resetTernToDefaults();
         fillTargetInputs();
       } catch(e){}
@@ -140,7 +140,7 @@ async function syncNow(){
     migrateLocalData(); initFoods(); load(); updateDayLabel(); renderKeepingOpen();
     durableMirrorSoon();
     const state = { v:1, days: merged.days, meta: merged.meta,
-      targets: {floor:FLOOR_M, ceil:CEIL_M, pCfg:P_CFG, cCap:C_CAP, fCap:F_CAP, maint:MAINT, profile:PROFILE, trendStart:TREND_START, goalTargets:GOAL_TARGETS, goalTargetDate:GOAL_TARGET_DATE, goal:GOAL, mealPlan:MEAL_PLAN, train:TRAIN, planner:PLANNER_SETTINGS, ternDefaults:TERN_DEFAULTS},
+      targets: {floor:FLOOR_M, ceil:CEIL_M, pCfg:P_CFG, cCap:C_CAP, fCap:F_CAP, maint:MAINT, profile:PROFILE, trendStart:TREND_START, goalTargets:GOAL_TARGETS, goalTargetDate:GOAL_TARGET_DATE, goal:GOAL, mealPlan:MEAL_PLAN, train:TRAIN, planner:PLANNER_SETTINGS, ternDefaults:TERN_DEFAULTS, pins:PINS},
       pen: {k:Math.round((INFLATE-1)*100), p:Math.round((1-DEDUCT)*100)},
       tUpdated: targetsStamp(),
       templates: templates(), tplUpdated: tplStamp(),

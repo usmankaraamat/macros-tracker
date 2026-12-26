@@ -127,22 +127,31 @@ function saveWeights(map, meta){
   try{ localStorage.setItem('ledger_weights', JSON.stringify(map));
        localStorage.setItem('ledger_weights_meta', JSON.stringify(meta)); }catch(e){}
 }
-document.getElementById('wSaveBtn').onclick = async ()=>{
-  const v = parseFloat(document.getElementById('wIn').value);
-  if (!v || v <= 0){ document.getElementById('wIn').focus(); return; }
+async function saveWeighInValue(v){
+  if (!v || !(v > 0)) return false;
   // 37.2 for 73.2 would bend every trend that reads this, so a jump gets one question.
   const date = VIEW_DATE, near = LedgerCore.weighInSummary(weightSeries(), date);
   if (near && near.last && Math.abs(v - near.last.kg) > 4 && !(await confirmSheet({ title: `Log ${v} kg?`,
-    body: `Your last weigh-in was ${near.last.kg} kg, on ${prettyDate(near.last.date)}.`, confirmLabel: `Log ${v} kg` }))) return;
-  if (date !== VIEW_DATE) return;
+    body: `Your last weigh-in was ${near.last.kg} kg, on ${prettyDate(near.last.date)}.`, confirmLabel: `Log ${v} kg` }))) return false;
+  if (date !== VIEW_DATE) return false;
   const map = weightsMap(), meta = weightsMeta();
   map[VIEW_DATE] = v; meta[VIEW_DATE] = new Date().toISOString();
   saveWeights(map, meta); scheduleSync();
-  delete document.getElementById('wIn').dataset.draft;
+  const wIn = document.getElementById('wIn'); if (wIn) delete wIn.dataset.draft;
+  const wqIn = document.getElementById('wqIn'); if (wqIn) delete wqIn.dataset.draft;
   if (typeof invalidateBounds === 'function') invalidateBounds();
   if (typeof applyAdaptiveCorridor === 'function') applyAdaptiveCorridor();
+  haptic();
   render();
-  toast('Weigh-in saved');
+  toast(`Weigh-in saved · ${v} kg`);
+  return true;
+}
+document.getElementById('wSaveBtn').onclick = async ()=>{
+  const wIn = document.getElementById('wIn');
+  const raw = wIn.value.trim();
+  const v = raw !== '' ? parseFloat(raw) : parseFloat(wIn.placeholder);
+  if (!v || v <= 0){ wIn.focus(); return; }
+  await saveWeighInValue(v);
 };
 document.getElementById('wIn').addEventListener('keydown', e=>{ if (e.key==='Enter') document.getElementById('wSaveBtn').click(); });
 // Maintenance band rides with the targets bundle (persists + syncs); dates are ephemeral.

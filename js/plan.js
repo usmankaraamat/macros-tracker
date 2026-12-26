@@ -63,12 +63,13 @@ function renderSupps(){
     return;
   }
   let dueNow = 0, pending = 0;
-  wrap.innerHTML = list.map((s, i)=>{
+  const dueUntaken = [];
+  const cardsHtml = list.map((s, i)=>{
     const taken = suppTakenMap(s.id);
     const cells = LedgerCore.supplementWindow(s, taken, VIEW_DATE, SUPP_STRIP_DAYS);
     const st = LedgerCore.supplementStats(cells);
     const cell = cells[cells.length-1];
-    if (cell.due) { dueNow++; if (!cell.taken) pending++; }
+    if (cell.due) { dueNow++; if (!cell.taken){ pending++; dueUntaken.push(s); } }
     const cls = cell.taken ? 'done' : (cell.due ? 'on' : 'off');
     // The one line that answers the question: take it, done, or off — and if off, when next.
     let sub;
@@ -94,6 +95,24 @@ function renderSupps(){
       <button type="button" class="supp-take ${cell.due && !cell.taken ? '' : 'ghost'}" data-supptake="${i}">${cell.taken?'Undo':'Take'}</button>
     </div>`;
   }).join('');
+  const allBar = dueUntaken.length >= 2
+    ? `<button type="button" class="sm supp-take-all" id="suppTakeAllBtn">Take all due (${dueUntaken.length})</button>` : '';
+  wrap.innerHTML = allBar + cardsHtml;
+  const takeAllBtn = document.getElementById('suppTakeAllBtn');
+  if (takeAllBtn) takeAllBtn.onclick = ()=>{
+    const targetDate = VIEW_DATE;
+    const log = suppLog(), meta = suppLogMeta();
+    const prev = (log[targetDate] || []).slice();
+    const cur = prev.slice();
+    dueUntaken.forEach(s=>{ if (cur.indexOf(s.id) < 0) cur.push(s.id); });
+    log[targetDate] = cur; meta[targetDate] = new Date().toISOString();
+    saveSuppLog(log, meta); scheduleSync(); haptic(); render();
+    toast(`Logged ${dueUntaken.length} supplements`, { undo: ()=>{
+      const l = suppLog(), m = suppLogMeta();
+      l[targetDate] = prev; m[targetDate] = new Date().toISOString();
+      saveSuppLog(l, m); scheduleSync(); render();
+    } });
+  };
   wrap.querySelectorAll('[data-supptake]').forEach(b=>{
     b.onclick = ()=>{ const s = supps()[+b.dataset.supptake]; if (s) toggleSupp(s.id, VIEW_DATE); };
   });
@@ -635,9 +654,14 @@ function attachTernDrag(){
   let dragging = false;
   const toBary = ev => {
     const r = svg.getBoundingClientRect();
-    // Map client px into the viewBox coordinate space (viewBox -14 -6 268 214).
-    const sx = -14 + (ev.clientX - r.left) / r.width * 268;
-    const sy = -6  + (ev.clientY - r.top)  / r.height * 214;
+    // Map client px into the live SVG viewBox coordinate space.
+    const vb = svg.viewBox && svg.viewBox.baseVal;
+    const vx = vb && vb.width ? vb.x : -40;
+    const vy = vb && vb.height ? vb.y : -12;
+    const vw = vb && vb.width ? vb.width : 320;
+    const vh = vb && vb.height ? vb.height : 228;
+    const sx = vx + (ev.clientX - r.left) / r.width * vw;
+    const sy = vy + (ev.clientY - r.top) / r.height * vh;
     return LedgerCore.ternary.clampBary(LedgerCore.ternary.baryFromCartesian(sx, sy, TV));
   };
   const move = ev => { tState.w = toBary(ev); updateTernReadout(); ev.preventDefault(); };

@@ -148,19 +148,25 @@ hydrateIcons();
 document.getElementById('installAppBtn').onclick=()=>requestEatifyInstall();
 
 const PIN_KEYS = {header:'eatify.pin.header', calories:'eatify.pin.calories'};
-function setPinned(kind, pinned){
+function setPinned(kind, pinned, persist){
   const el = kind==='header' ? document.querySelector('.app-header') : document.getElementById('instrument');
   const btn = document.getElementById(kind==='header' ? 'headerPin' : 'caloriePin');
-  el?.classList.toggle('is-pinned',pinned);
-  btn?.setAttribute('aria-pressed',String(pinned));
-  document.body.classList.toggle('header-pinned',document.querySelector('.app-header')?.classList.contains('is-pinned'));
-  try{ localStorage.setItem(PIN_KEYS[kind],pinned?'true':'false'); }catch(e){}
+  el?.classList.toggle('is-pinned', !!pinned);
+  btn?.setAttribute('aria-pressed', String(!!pinned));
+  document.body.classList.toggle('header-pinned', document.querySelector('.app-header')?.classList.contains('is-pinned'));
+  try{ localStorage.setItem(PIN_KEYS[kind], pinned ? 'true' : 'false'); }catch(e){}
+  if (persist){
+    PINS[kind] = !!pinned;
+    saveTargets();
+  }
 }
-for(const [kind,key] of Object.entries(PIN_KEYS)){
-  let pinned=false; try{ pinned=localStorage.getItem(key)==='true'; }catch(e){}
-  setPinned(kind,pinned);
+function applyPins(){
+  setPinned('header', !!PINS.header, false);
+  setPinned('calories', PINS.calories !== false, false);
+}
+for(const kind of Object.keys(PIN_KEYS)){
   document.getElementById(kind==='header'?'headerPin':'caloriePin').onclick=event=>
-    setPinned(kind,event.currentTarget.getAttribute('aria-pressed')!=='true');
+    setPinned(kind, event.currentTarget.getAttribute('aria-pressed')!=='true', true);
 }
 
 const gearBtn = document.getElementById('gear');
@@ -359,6 +365,8 @@ function navClose(returnFocus){
   if (returnFocus) navToggleBtn.focus();
 }
 navToggleBtn.onclick = ()=> sidebarEl.hidden ? navOpen() : navClose(true);
+const headNameEl = document.querySelector('.head-name');
+if (headNameEl) headNameEl.addEventListener('click', ()=> sidebarEl.hidden ? navOpen() : navClose(true));
 document.getElementById('navClose').onclick = ()=> navClose(true);
 navBackdropEl.onclick = ()=> navClose(true);
 
@@ -466,7 +474,6 @@ function syncComposerTray(){
   const wasOpen = !tray.hidden;
   tray.hidden = status.hidden && !pending.length;
   if (!tray.hidden && !wasOpen) tray.scrollTop = 0;
-  if (typeof renderSuggestions === 'function' && ACTIVE_TAB === 'today') renderSuggestions();
   measureComposer();
 }
 // Publish the composer's real height so the page can reserve it. offsetHeight
@@ -482,10 +489,27 @@ measureComposer();
 // "Log a meal" always exposes the offline-history library. The remaining rows
 // still participate in the visibility check for older/embedded markup.
 function syncAddPanel(){
-  const empty = ['offlineMealsBtn','tplChips','manualBlock']
+  const empty = ['offlineMealsBtn','tplChips','freqWrap','manualBlock']
     .every(id => document.getElementById(id).hidden);
   document.getElementById('addPanel').hidden = empty;
 }
+
+// Filter the saved-foods <select> in manual logging so 200+ foods stay searchable.
+function filterFoodSelect(){
+  const sel = document.getElementById('food');
+  const inp = document.getElementById('foodFilter');
+  if (!sel) return;
+  const q = inp ? inp.value.trim().toLowerCase() : '';
+  const cur = sel.value;
+  const keys = Object.keys(foodBase).sort((a, b)=> a.localeCompare(b));
+  const shown = q ? keys.filter(k => k.toLowerCase().includes(q)) : keys;
+  sel.innerHTML = shown.map(k => `<option value="${escapeAttr(k)}">${escapeHtml(k)}</option>`).join('');
+  if (cur && shown.includes(cur)) sel.value = cur;
+  else if (shown.length) sel.value = shown[0];
+  if (typeof updateProjection === 'function') updateProjection();
+}
+const foodFilterEl = document.getElementById('foodFilter');
+if (foodFilterEl) foodFilterEl.addEventListener('input', filterFoodSelect);
 
 // Reveal the manual USDA block (in the page, where it has room) and take the
 // user to it. Called from the ⌃ menu and from the frequent-food chips.
@@ -979,7 +1003,7 @@ document.getElementById('exportBtn').onclick = async ()=>{
   allDays(true).forEach(d => { days[d.date] = d.ledger; });
   days[VIEW_DATE] = ledger;                       // the on-screen day's live state wins
   const payload = { exported: dateStr(), version: 3, schema:DATA_SCHEMA_VERSION,
-    targets: {floor:FLOOR_M,ceil:CEIL_M,pCfg:P_CFG,p:Math.round(P_TARGET),cCap:C_CAP,fCap:F_CAP,maint:MAINT,profile:PROFILE,trendStart:TREND_START,goalTargets:GOAL_TARGETS,goalTargetDate:GOAL_TARGET_DATE,goal:GOAL,mealPlan:MEAL_PLAN,train:TRAIN,planner:PLANNER_SETTINGS,ternDefaults:TERN_DEFAULTS},
+    targets: {floor:FLOOR_M,ceil:CEIL_M,pCfg:P_CFG,p:Math.round(P_TARGET),cCap:C_CAP,fCap:F_CAP,maint:MAINT,profile:PROFILE,trendStart:TREND_START,goalTargets:GOAL_TARGETS,goalTargetDate:GOAL_TARGET_DATE,goal:GOAL,mealPlan:MEAL_PLAN,train:TRAIN,planner:PLANNER_SETTINGS,ternDefaults:TERN_DEFAULTS,pins:PINS},
     pen: {k:Math.round((INFLATE-1)*100), p:Math.round((1-DEDUCT)*100)},
     weights: weightsMap(), measures: measureMap(), mMeta: measureMeta(), templates: templates(),
     supps: supps(), suppLog: suppLog(),
@@ -1094,10 +1118,11 @@ document.getElementById('importFile').onchange = (ev)=>{
             .filter(x=>x&&typeof x.name==='string'&&x.base&&typeof x.base==='object');
           // Planner settings come back only when they still validate.
           if (t.planner && LedgerPlanner.appSettings(t.planner).ok) PLANNER_SETTINGS = t.planner;
+          if (t.pins && typeof t.pins === 'object') PINS = { header: !!t.pins.header, calories: t.pins.calories !== false };
           saveTargets();
           if(typeof resetTernToDefaults==='function')resetTernToDefaults();
         }
-        fillTargetInputs();
+        fillTargetInputs(); applyPins();
         if (data.weights && typeof data.weights === 'object'){
           const map = Object.assign({}, data.weights, weightsMap());   // restore fills gaps; local wins on clash
           const meta = weightsMeta(); const now = new Date().toISOString();
@@ -1265,6 +1290,8 @@ try {
 } catch(e){}
 migrateLocalData();
 document.getElementById('closeDayBtn').onclick = closeDay;
+const closeDayBannerBtn = document.getElementById('closeDayBannerBtn');
+if (closeDayBannerBtn) closeDayBannerBtn.onclick = closeDay;
 document.getElementById('backToTodayBtn').onclick = ()=> viewDay(ACTIVE_DATE, true);
 const fixDatesBannerBtn = document.getElementById('fixDatesBannerBtn');
 if (fixDatesBannerBtn) fixDatesBannerBtn.onclick = ()=> openDateShiftSheet();
@@ -1282,7 +1309,7 @@ if (dayLabelBtn && dayJump){
 updateDayLabel();
 document.getElementById('suppAnchor').value = ACTIVE_DATE;   // "an ON day you're sure of" defaults to today
 renderSuppDayPick();
-loadTargets(); fillTargetInputs(); loadKeys(); initFoods(); load(); requestPersistence();
+loadTargets(); applyPins(); fillTargetInputs(); loadKeys(); initFoods(); load(); requestPersistence();
 // A logging app opens on Today — except mid-workout on a training day, when the thing being logged is sets.
 // Launch-time only: never yank the view out from under someone already using the app.
 const _liftOnBoot = TRAIN.autoLift !== false && inWorkoutWindow() && greetingTrainingDay(ACTIVE_DATE);

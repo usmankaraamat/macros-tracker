@@ -16,19 +16,74 @@ function initFoods(){
     if (e.source) foodSource[e.name] = e.source;
   });
   const sel = document.getElementById('food');
-  sel.innerHTML = Object.keys(foodBase).map(k=>`<option value="${escapeAttr(k)}">${escapeHtml(k)}</option>`).join('');
+  if (typeof filterFoodSelect === 'function') filterFoodSelect();
+  else sel.innerHTML = Object.keys(foodBase).map(k=>`<option value="${escapeAttr(k)}">${escapeHtml(k)}</option>`).join('');
+  _rememberedMap = null;
 }
 // Register a resolved food into the picker + registry so it's selectable/reusable.
 function registerFood(name, base, source){
-  if (!foodBase[name]) {
-    foodBase[name] = base;
-    const opt = document.createElement('option');
-    opt.textContent = name;
-    document.getElementById('food').appendChild(opt);
-  } else {
-    foodBase[name] = base;                   // refresh in case values differ
-  }
+  const isNew = !foodBase[name];
+  foodBase[name] = base;                   // refresh in case values differ
   if (source) foodSource[name] = source;
+  if (isNew){
+    if (typeof filterFoodSelect === 'function') filterFoodSelect();
+    else {
+      const opt = document.createElement('option');
+      opt.value = name; opt.textContent = name;
+      document.getElementById('food').appendChild(opt);
+    }
+  }
+}
+
+// ---- Local remembered-match cache & in-session USDA cache ----
+// Maps normalized said/name/shortFoodName -> most recently used nutrition record from
+// local history, templates, and built-in DB so common foods resolve offline in 0ms.
+let _rememberedMap = null;
+const _usdaCache = new Map();
+function normMatchKey(s){ return String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim(); }
+function rememberedMap(){
+  if (_rememberedMap) return _rememberedMap;
+  const map = new Map();
+  const put = (key, rec) => {
+    const k = normMatchKey(key);
+    if (!k || !rec || !rec.name || !rec.base) return;
+    if (!map.has(k)) map.set(k, rec);
+  };
+  try {
+    const days = allDays(true).slice().sort((a, b) => a.date < b.date ? 1 : -1);
+    days.forEach(d => (d.ledger || []).forEach(e => {
+      if (!e || !e.name || !e.base || e.source === 'import') return;
+      const rec = { id: e.match && e.match.id != null ? e.match.id : undefined, name: e.name, base: e.base, src: e.source || 'DB' };
+      if (e.match && e.match.said) put(e.match.said, rec);
+      put(e.name, rec);
+      put(LedgerCore.shortFoodName(e.name), rec);
+    }));
+  } catch(e){}
+  try {
+    templates().forEach(t => (t.items || []).forEach(e => {
+      if (!e || !e.name || !e.base) return;
+      const rec = { name: e.name, base: e.base, src: e.source || 'DB' };
+      put(e.name, rec);
+      put(LedgerCore.shortFoodName(e.name), rec);
+    }));
+  } catch(e){}
+  Object.keys(DB).forEach(k => {
+    const rec = { name: k, base: DB[k], src: 'DB' };
+    put(k, rec);
+    put(LedgerCore.shortFoodName(k), rec);
+  });
+  _rememberedMap = map;
+  return map;
+}
+function rememberedCandidate(query, prep){
+  const q = normMatchKey(query);
+  if (!q) return null;
+  const rec = rememberedMap().get(q);
+  if (!rec || !rec.base || rec.base.incomplete) return null;
+  if (rec.src === 'AI est') return null;
+  if (LedgerCore.identityIssue(rec.name, query)) return null;
+  if (prep && LedgerCore.prepIssue(rec.name, query, prep)) return null;
+  return { id: rec.id, name: rec.name, base: rec.base, src: rec.src || 'DB', remembered: true };
 }
 
 // ---- USDA FoodData Central ----
@@ -67,6 +122,9 @@ async function usdaSearch(query, estKcal, prep){
 // apiQuery is what USDA is asked for; rankQuery is what the results are scored against.
 // They differ only for pinned ingredients (see above).
 async function usdaFetchRanked(apiQuery, rankQuery, estKcal, prep){
+  const p = prep || {};
+  const cacheKey = `${normMatchKey(apiQuery)}|${normMatchKey(rankQuery)}|${p.state||''}|${p.addedFat||''}`;
+  if (_usdaCache.has(cacheKey)) return _usdaCache.get(cacheKey).map(f => Object.assign({}, f));
   // POST with a JSON body — the documented form. Passing dataType as an array here
   // avoids the URL-encoding quirks that make the GET query 400 on spaces/parens.
   const body = JSON.stringify({
@@ -102,12 +160,23 @@ async function usdaFetchRanked(apiQuery, rankQuery, estKcal, prep){
     d = await r.json();
   }
   const foods = (d.foods||[]).map(f => ({ id:f.fdcId, name:f.description, base:nutrientsFrom(f) }));
-  return LedgerCore.rankFoods(foods, rankQuery, estKcal, prep || {});
+  const ranked = LedgerCore.rankFoods(foods, rankQuery, estKcal, p);
+  if (ranked.length) _usdaCache.set(cacheKey, ranked);
+  return ranked;
 }
-// Local reference records (home roti, paratha, ...) first, then USDA. A USDA failure
-// still returns the local records when there are some, so roti resolves offline too.
-async function foodSearch(query, estKcal, prep){
+// Local reference records (home roti, paratha, ...) first, then remembered matches from
+// the user's own history (skipped when opts.forceUSDA is set), then USDA. A USDA failure
+// still returns local/remembered records when there are some, so common foods work offline.
+async function foodSearch(query, estKcal, prep, opts){
+  const o = opts || {};
   const local = LedgerCore.localCandidates(query, prep).map(f => Object.assign({}, f));
+  if (!o.forceUSDA){
+    const rem = rememberedCandidate(query, prep);
+    if (rem && !local.some(f => normMatchKey(f.name) === normMatchKey(rem.name))){
+      return local.concat([rem]);
+    }
+    if (local.length && !o.includeUSDA) return local;
+  }
   let usda = [];
   try { usda = await usdaSearch(query, estKcal, prep); }
   catch(e){ if (!local.length) throw e; }
@@ -443,6 +512,7 @@ function renderPendItem(p, i){
   const picker = (p.candidates.length || p.estBase)
     ? `<select id="pf${i}" style="margin-top:6px;font-size:var(--fs-1)">${opts}</select>` : '';
   const warn = pendWarn(p);
+  const needsOpen = !!(warn || r.source === 'AI est' || p._expanded);
   const warnLine = warn ? `<div class="tactical bad" style="margin-top:6px;font-size:var(--fs-1);padding-left:8px">${escapeHtml(warn)}</div>` : '';
   const qv = (p.name||'').replace(/"/g,'&quot;');
   // "You said X → matched Y": the match is shown as a claim to check, not a fact. A
@@ -463,15 +533,18 @@ function renderPendItem(p, i){
       <input type="number" id="pg${i}" value="${Math.round(p.grams)}" min="0" step="1" title="grams">
     </div>
     ${matchLine}
-    ${picker}
     <div class="pend-macros num ${(+p.grams>0 && p.include)?'':'zero'}" id="pm${i}">${pendItemMacroStr(p)}</div>
-    <div class="pend-research">
-      <input type="text" id="pq${i}" value="${qv}" placeholder="wrong match? type a better USDA term">
-      <button class="sm ghost" data-research="${i}" title="Search USDA for this term">&#8635;</button>
-    </div>
     <div class="pend-tog">
       <label class="chk"><input type="checkbox" id="pw${i}" ${p.weighed?'checked':''}> weighed</label>
     </div>
+    <details class="pend-alt"${needsOpen ? ' open' : ''} data-palt="${i}">
+      <summary>Change match</summary>
+      ${picker}
+      <div class="pend-research">
+        <input type="text" id="pq${i}" value="${qv}" placeholder="wrong match? type a better USDA term">
+        <button class="sm ghost" data-research="${i}" title="Search USDA for this term">&#8635;</button>
+      </div>
+    </details>
     ${warnLine}
   </div>`;
 }
@@ -486,11 +559,12 @@ async function researchPending(i){
   const q = (inp && inp.value || '').trim();
   if (!q) return;
   syncPendingFromDOM();                              // keep other edits (grams, toggles, picks)
+  target._expanded = true;
   const btn = document.querySelector(`[data-research="${i}"]`);
   if (btn){ btn.disabled = true; btn.innerHTML = '<span class="spin"></span>'; }
   try {
     const est = target.estBase && target.estBase.kcal;
-    const cands = (await foodSearch(q, est, target.prep)).slice(0,6);
+    const cands = (await foodSearch(q, est, target.prep, { forceUSDA: true })).slice(0,6);
     if (gen !== _pendingGen || pending[i] !== target) return;
     if (cands.length){
       target.candidates = cands; target.name = q;
@@ -514,13 +588,15 @@ function renderPending(){
       else blocks[seen[dish]].idxs.push(i);
     } else blocks.push({dish:'', idxs:[i]});
   });
-  wrap.innerHTML = blocks.map(b=>{
+  const included = pending.filter(p => p.include);
+  const allWeighed = included.length > 0 && included.every(p => p.weighed);
+  wrap.innerHTML = blocks.map((b, bi)=>{
     const items = b.idxs.map(i=>renderPendItem(pending[i], i)).join('');
     if (!b.dish) return items;
     const gTotal = b.idxs.reduce((s,i)=> s + (pending[i].include ? (+pending[i].grams||0) : 0), 0);
     return `<div class="pend-group">
-      <div class="pend-group-head">🍽️ ${escapeHtml(b.dish)}
-        <span class="pgh-meta">${b.idxs.length} ingredient${b.idxs.length>1?'s':''} · ${Math.round(gTotal)}g</span></div>
+      <div class="pend-group-head"><span>🍽️ ${escapeHtml(b.dish)} <small class="pgh-meta">${b.idxs.length} item${b.idxs.length>1?'s':''}</small></span>
+        <span class="pgh-scale"><input type="number" class="pgh-total" data-dish-scale="${bi}" value="${Math.round(gTotal)}" min="1" step="1" title="Edit total dish weight to scale all ingredients" aria-label="Total grams for ${escapeAttr(b.dish)}"><span>g</span></span></div>
       ${items}
     </div>`;
   }).join('')
@@ -529,6 +605,7 @@ function renderPending(){
   // it" must not be something you have to scroll a list to reach.
   + `<div class="pend-foot">
        <div id="pendSummaryWrap"></div>
+       <label class="chk pend-allw"><input type="checkbox" id="pendAllWeighed"${allWeighed?' checked':''}> All weighed</label>
        <div class="footer-actions">
          <button id="addPendingBtn">Add selected to ledger</button>
          <button class="ghost" id="discardBtn">Discard</button>
@@ -537,6 +614,41 @@ function renderPending(){
   updatePendSummary();
   document.getElementById('addPendingBtn').onclick = commitPending;
   document.getElementById('discardBtn').onclick = clearParseReview;
+  const allWCb = document.getElementById('pendAllWeighed');
+  if (allWCb) allWCb.onchange = ()=>{
+    syncPendingFromDOM();
+    pending.forEach(p=>{ if (p.include) p.weighed = allWCb.checked; });
+    renderPending();
+  };
+  wrap.querySelectorAll('details[data-palt]').forEach(det=>{
+    det.addEventListener('toggle', ()=>{
+      const idx = +det.dataset.palt;
+      if (pending[idx]) pending[idx]._expanded = det.open;
+    });
+  });
+  // Dish-total scaler: proportionally scales all included ingredients in the dish block.
+  const scaleDish = inp => {
+    const bi = +inp.dataset.dishScale;
+    const b = blocks[bi];
+    if (!b) return;
+    const newTotal = +inp.value;
+    if (!(newTotal > 0)) return;
+    syncPendingFromDOM();
+    const incIdxs = b.idxs.filter(i => pending[i].include);
+    const oldTotal = incIdxs.reduce((s, i)=> s + (+pending[i].grams || 0), 0);
+    if (!(oldTotal > 0)) return;
+    incIdxs.forEach(i=>{
+      pending[i].grams = Math.max(1, Math.round((+pending[i].grams || 0) * newTotal / oldTotal));
+      const gEl = document.getElementById('pg' + i);
+      if (gEl) gEl.value = pending[i].grams;
+    });
+    updatePendItemMacros();
+    updatePendSummary();
+  };
+  wrap.querySelectorAll('[data-dish-scale]').forEach(inp=>{
+    inp.addEventListener('change', ()=> scaleDish(inp));
+    inp.addEventListener('keydown', ev=>{ if (ev.key === 'Enter'){ ev.preventDefault(); scaleDish(inp); inp.blur(); } });
+  });
   wrap.querySelectorAll('[data-research]').forEach(btn=>{
     btn.onclick = ()=> researchPending(+btn.dataset.research);
   });
@@ -544,11 +656,19 @@ function renderPending(){
     inp.addEventListener('keydown', ev=>{ if (ev.key==='Enter'){ ev.preventDefault(); researchPending(+inp.id.slice(2)); } });
   });
   // Live totals: typing grams updates just the summary (keeps focus); a discrete toggle
-  // or candidate swap rebuilds the list. The re-search term box is exempt from rebuilds
-  // so an in-progress query isn't wiped when it loses focus.
-  wrap.oninput  = ev => { if (ev.target.id && ev.target.id.startsWith('pq')) return; syncPendingFromDOM(); updatePendItemMacros(); updatePendSummary(); };
-  // Don't rebuild DOM on grams input blur (pg*) or re-search (pq*) so clicks on Add/Discard aren't swallowed.
-  wrap.onchange = ev => { if (ev.target.id && (ev.target.id.startsWith('pq') || ev.target.id.startsWith('pg'))) return; syncPendingFromDOM(); renderPending(); };
+  // or candidate swap rebuilds the list. The re-search term box and dish scaler are exempt
+  // from rebuilds so an in-progress edit isn't wiped.
+  wrap.oninput  = ev => {
+    if (ev.target.id && ev.target.id.startsWith('pq')) return;
+    if (ev.target.classList && ev.target.classList.contains('pgh-total')) return;
+    syncPendingFromDOM(); updatePendItemMacros(); updatePendSummary();
+  };
+  // Don't rebuild DOM on grams input blur (pg*), re-search (pq*), or dish scaler so clicks aren't swallowed.
+  wrap.onchange = ev => {
+    if (ev.target.id && (ev.target.id.startsWith('pq') || ev.target.id.startsWith('pg') || ev.target.id === 'pendAllWeighed')) return;
+    if (ev.target.classList && ev.target.classList.contains('pgh-total')) return;
+    syncPendingFromDOM(); renderPending();
+  };
   syncComposerTray();
 }
 // Put the composer back to a bare input: no status, no list, tray closed.
@@ -648,20 +768,46 @@ async function handlePhotoPick(ev){
 document.getElementById('photoFile').onchange = handlePhotoPick;
 document.getElementById('photoGallery').onchange = handlePhotoPick;
 
-// AI meal parse → resolve each item against USDA, else keep the AI estimate.
-document.getElementById('parseBtn').onclick = async ()=>{
-  const text = document.getElementById('nlInput').value.trim();
+// Build a searchable catalog of local foods for the deterministic fast-path before AI.
+function buildLocalMealCatalog(){
+  const list = [];
+  const seen = new Set();
+  const push = rec => {
+    if (!rec || !rec.base || !rec.fullName) return;
+    const k = normMatchKey(rec.fullName) + '|' + normMatchKey(rec.name || '');
+    if (seen.has(k)) return;
+    seen.add(k);
+    list.push(rec);
+  };
+  if (typeof freqFoodsNow === 'function'){
+    freqFoodsNow().forEach(f => push({ name: f.name, fullName: f.fullName, base: f.items[0].base, source: f.items[0].source || 'DB', words: f.words || [], count: f.count || 0 }));
+  }
+  rememberedMap().forEach((rec, key) => {
+    push({ name: LedgerCore.shortFoodName(rec.name) || rec.name, fullName: rec.name, base: rec.base, source: rec.src || 'DB', words: [key], count: 1 });
+  });
+  try {
+    templates().forEach(t => {
+      if (t && t.name && Array.isArray(t.items) && t.items.length === 1 && t.items[0].base){
+        push({ name: t.name, fullName: t.items[0].name, base: t.items[0].base, source: t.items[0].source || 'DB', words: [t.name], count: 2 });
+      }
+    });
+  } catch(e){}
+  Object.keys(foodBase).forEach(name => {
+    push({ name: LedgerCore.shortFoodName(name) || name, fullName: name, base: foodBase[name], source: foodSource[name] || 'DB', words: [], count: 0 });
+  });
+  return list;
+}
+
+// AI meal parse → resolve each item concurrently against local cache / USDA, else AI estimate.
+async function runAiMealParse(text, photoB64){
   const status = document.getElementById('parseStatus');
-  if (!text && !mealPhotoB64){ document.getElementById('nlInput').focus(); return; }
-  closeComposerMenu();
-  busy(status, mealPhotoB64 ? 'Reading photo with AI…' : 'Parsing with AI…');
-  syncComposerTray();                          // the tray is where progress shows
+  busy(status, photoB64 ? 'Reading photo with AI…' : 'Parsing with AI…');
+  syncComposerTray();
   const btn = document.getElementById('parseBtn'); btn.disabled = true;
   try {
-    const items = await aiParse(text, mealPhotoB64);
-    busy(status, `Parsed ${items.length} item(s). Resolving nutrients via USDA…`);
-    pending = [];
-    for (const it of items){
+    const items = await aiParse(text, photoB64);
+    busy(status, `Parsed ${items.length} item(s). Resolving nutrients…`);
+    pending = await Promise.all(items.map(async it => {
       const estBase = (it.est && it.est.kcal!=null)
         ? {kcal:+it.est.kcal||0, p:+it.est.p||0, f:+it.est.f||0, c:+it.est.c||0} : null;
       const prep = {
@@ -676,7 +822,7 @@ document.getElementById('parseBtn').onclick = async ()=>{
             : LedgerCore.localCandidates(it.name, prep).map(f => Object.assign({}, f));
         } catch(e){ /* fall back to AI estimate */ }
       }
-      pending.push({
+      return {
         name: it.name || 'unknown',
         said: it.name || 'unknown',              // the parser's words; kept when a re-search renames the item
         prep,
@@ -686,17 +832,11 @@ document.getElementById('parseBtn').onclick = async ()=>{
         // Share of this food's sugar that is free/added (AI's read); null → name heuristic later.
         freeFrac: (it.freeSugarFrac==null || it.freeSugarFrac==='') ? null : Math.max(0, Math.min(1, +it.freeSugarFrac || 0)),
         candidates, estBase,
-        // Default to the best plausible USDA match; fall back to the AI estimate when the
-        // top match's calories are wildly off the estimate (USDA returned the wrong food).
-        // A pinned ingredient (e.g. chicken → cooked breast) skips both and takes the pin.
-        // A record that is a different food or is missing macros is never the default.
         sel: LedgerCore.defaultSelection(candidates, estBase && estBase.kcal, LedgerCore.foodPin(it.name), it.name, prep),
         include: true
-      });
-    }
+      };
+    }));
     const nDb = pending.filter(p=>p.sel!=='est').length;
-    // Terse: the tray is short and the list below it now says "check me" on its
-    // own, so the status line reports provenance and gets out of the way.
     setStatus(status, `${pending.length} item${pending.length>1?'s':''} via ${AI_VIA} · ${nDb} database match${nDb===1?'':'es'}, ${pending.length-nDb} AI-estimated`);
     setMealPhoto(null);                        // consumed — don't leak into the next parse
     renderPending();                           // opens the tray under the bar; no page jump
@@ -704,6 +844,43 @@ document.getElementById('parseBtn').onclick = async ()=>{
     setStatus(status, err.message, 'bad');
     pending = []; renderPending();
   } finally { btn.disabled = !hasAI(); }
+}
+
+document.getElementById('parseBtn').onclick = async ()=>{
+  const text = document.getElementById('nlInput').value.trim();
+  const status = document.getElementById('parseStatus');
+  if (!text && !mealPhotoB64){ document.getElementById('nlInput').focus(); return; }
+  closeComposerMenu();
+  // Local fast-path: explicit-weight known foods resolve instantly without AI or network.
+  if (!mealPhotoB64 && text){
+    const localItems = LedgerCore.parseLocalMeal(text, buildLocalMealCatalog());
+    if (localItems && localItems.length){
+      pending = localItems.map(it => ({
+        name: it.name,
+        said: it.said,
+        prep: { state: 'unknown', addedFat: 'unknown' },
+        partOf: '',
+        grams: it.grams,
+        weighed: true,
+        freeFrac: null,
+        candidates: [{ name: it.name, base: it.base, src: it.source || 'DB' }],
+        estBase: null,
+        sel: 'u0',
+        include: true,
+        _localFast: true
+      }));
+      status.hidden = false;
+      status.className = 'tactical good';
+      status.innerHTML = `Resolved locally · ${localItems.length} item${localItems.length===1?'':'s'} — no AI or network used `
+        + `<button type="button" class="sm ghost" id="askAiInsteadBtn" style="margin-left:6px">Ask AI instead</button>`;
+      announce(`Resolved ${localItems.length} items locally`);
+      renderPending();
+      const aiInstead = document.getElementById('askAiInsteadBtn');
+      if (aiInstead) aiInstead.onclick = ()=> runAiMealParse(text, null);
+      return;
+    }
+  }
+  await runAiMealParse(text, mealPhotoB64);
 };
 
 document.getElementById('addBtn').onclick = ()=>{

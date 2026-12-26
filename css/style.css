@@ -2049,7 +2049,8 @@ body.settings-open .toast { bottom: calc(16px + env(safe-area-inset-bottom)); }
 #settingsPanel.settings-shell { padding: 0; background: transparent; border: 0; box-shadow: none; }
 body.settings-open .tabview,
 body.settings-open .composer,
-body.settings-open #pastBanner { display: none !important; }
+body.settings-open #pastBanner,
+body.settings-open #openDayBanner { display: none !important; }
 .settings-effective {
   display: grid;
   gap: 2px;
@@ -2362,15 +2363,6 @@ details.meal > summary::before { margin-right: 0; }
 
 /* ========================= the three daily screens ======================== */
 
-/* Past meals above the composer: one row under the thumb, scrolled sideways. */
-.suggest { display: flex; gap: 8px; margin: 0 calc(-1 * var(--gutter)) 10px; padding: 0 var(--gutter); overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain; }
-.suggest[hidden] { display: none; }
-.suggest::-webkit-scrollbar { display: none; }
-.suggest .chip { flex: none; max-width: 15rem; min-height: var(--tap); margin: 0; padding: 0 14px; font-size: var(--fs-2); color: var(--chalk); }
-.suggest .chip { white-space: nowrap; }
-.suggest .chip span { overflow: hidden; text-overflow: ellipsis; }
-.suggest .chip small { margin-left: 4px; }
-
 /* Weigh-in */
 .wi-row { display: grid; grid-template-columns: 64px 1fr 64px; gap: 10px; margin-bottom: 10px; }
 .wi-step { min-height: 72px; padding: 0; font-size: var(--fs-5, 28px); }
@@ -2409,6 +2401,59 @@ details.meal > summary::before { margin-right: 0; }
 .rest-timer { position: fixed; z-index: 41; left: 0; right: 0; bottom: 0; max-width: 620px; margin: 0 auto; border-width: 1px 0 0; border-radius: 0;
   padding: 12px var(--gutter) calc(12px + env(safe-area-inset-bottom)); background: var(--bench); }
 .rest-timer[hidden] { display: none; }
-.rest-timer-row { margin-top: 6px; } .rest-timer-time { font-size: 28px; font-weight: 700; } .rest-timer-skip { min-height: var(--tap); padding: 4px 20px; }
+.rest-timer-row { margin-top: 6px; } .rest-timer-time { font-size: var(--fs-5); font-weight: 700; } .rest-timer-skip { min-height: var(--tap); padding: 4px 16px; }
 #tabLift:has(.rest-timer:not([hidden])) { padding-bottom: 96px; }
 body:has(#tabLift:not([hidden]) .rest-timer:not([hidden])) .toast { bottom: calc(100px + env(safe-area-inset-bottom)); }
+
+/* ---- Common food chips (directly below saved meals) ---- */
+.freq-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin: 4px 0 7px; }
+.freq-head .label { margin: 0; }
+.freq-hint { font-size: var(--fs-1); color: var(--faint); }
+.chip .chip-plus {
+  width: 32px; height: 32px; min-height: 32px; padding: 0;
+  font-family: var(--data); font-size: var(--fs-3); font-weight: 600; line-height: 1;
+  color: var(--accent); border-radius: 8px;
+}
+.chip .chip-plus:hover:not(:disabled) { color: var(--chalk); background: var(--accent-wash); }
+
+/* ---- Weigh sheet presets & weighed checkbox ---- */
+.weigh-presets { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+.weigh-presets .chip { min-height: 40px; padding: 6px 14px; font-size: var(--fs-2); }
+.weigh-chk { margin: 4px 0 14px; }
+
+/* ---- Manual saved-food filter & meal-card Log again ---- */
+.food-filter { margin-bottom: 6px; min-height: 40px; font-size: var(--fs-2); }
+.meal-total { align-items: center; }
+.meal-again-btn { min-height: 34px; padding: 5px 11px; flex: none; }
+
+/* ---- Compact AI review tray, dish scaler, and All weighed ---- */
+.pend-alt { margin-top: 6px; padding-left: 26px; }
+.pend-alt > summary { min-height: 30px; font-size: var(--fs-1); color: var(--graphite); }
+.pend-alt[open] > summary { margin-bottom: 6px; color: var(--chalk); }
+.pgh-scale { display: inline-flex; align-items: center; gap: 4px; font-family: var(--data); font-size: var(--fs-1); color: var(--graphite); }
+.pgh-total { width: 68px; min-height: 32px; padding: 4px 6px; text-align: right; font-size: var(--fs-1); }
+.pend-allw { margin: 8px 0 2px; }
+
+/* ---- Lift quick-logger RIR pills, warm-up toggle, and set action sheet ---- */
+.qs-opts { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.qs-rir { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.qs-rir-lbl { font-family: var(--data); font-size: var(--fs-1); letter-spacing: 0.08em; text-transform: uppercase; color: var(--faint); margin-right: 4px; }
+.qs-rir .chip { min-height: 36px; min-width: 36px; padding: 4px 9px; justify-content: center; font-size: var(--fs-1); }
+.qs-rir .chip.on { color: var(--c-ink); border-color: var(--accent); background: var(--accent-wash); }
+.qs-wu { min-height: 36px; }
+.sa-actions { grid-template-columns: 1fr 1fr 1.2fr; }
+
+/* ---- Self-dismissing Daily Check-in inside Today's read ---- */
+.checkin-item { flex-wrap: wrap; gap: 8px 10px; }
+.checkin-label { font-family: var(--data); font-size: var(--fs-1); font-weight: 600; letter-spacing: 0.1em; text-transform: uppercase; color: var(--faint); flex: none; min-width: 58px; }
+.checkin-supps { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex: 1; min-width: 0; }
+.checkin-supps .chip { min-height: 36px; padding: 4px 11px; }
+.checkin-supps button.sm { min-height: 36px; }
+.checkin-weigh { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; }
+.checkin-weigh .wq-step { width: 36px; min-width: 36px; min-height: 36px; padding: 0; font-size: var(--fs-3); }
+.checkin-weigh input { width: 78px; min-height: 36px; padding: 4px 8px; text-align: center; font-size: var(--fs-2); font-weight: 600; }
+.checkin-weigh #wqLog { min-height: 36px; width: auto; padding: 4px 14px; }
+.supp-take-all { width: 100%; margin-bottom: 8px; min-height: 38px; }
+
+/* ---- Make header section name obviously clickable for opening nav ---- */
+.head-name { cursor: pointer; }

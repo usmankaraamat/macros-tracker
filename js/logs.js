@@ -83,15 +83,26 @@ function waistTrendRecent(){
 function renderMeasureForm(){
   const wrap = document.getElementById('measureForm'); if (!wrap) return;
   const cur = measureMap()[VIEW_DATE] || {};
+  const prev = latestMeasuresUpTo(prevDayStr(VIEW_DATE));
   const sex = PROFILE.sex;
   wrap.innerHTML = MEASURE_FIELDS.map(f=>{
     const need = f.navy === true || (f.navy === 'female' && sex === 'female');
     const tag = need ? ' <span class="measure-req" title="feeds the body-fat estimate">◈</span>' : '';
     const samples=cur._samples&&cur._samples[f.key];
     const v = samples&&samples.length ? samples.join(', ') : (cur[f.key] != null ? cur[f.key] : '');
+    const ph = prev && prev.m && +prev.m[f.key] > 0 ? `last ${(+prev.m[f.key]).toFixed(1)} cm` : 'cm or 3 readings';
     return `<div><label for="m_${f.key}">${escapeHtml(f.label)}${tag}</label>`
-      + `<input type="text" id="m_${f.key}" data-mkey="${f.key}" inputmode="decimal" placeholder="cm or 3 readings" value="${escapeAttr(v)}"></div>`;
+      + `<input type="text" id="m_${f.key}" data-mkey="${f.key}" inputmode="decimal" placeholder="${escapeAttr(ph)}" value="${escapeAttr(v)}"></div>`;
   }).join('');
+  const mInputs = Array.from(wrap.querySelectorAll('[data-mkey]'));
+  mInputs.forEach((inp, idx)=>{
+    inp.addEventListener('keydown', ev=>{
+      if (ev.key !== 'Enter') return;
+      ev.preventDefault();
+      if (idx < mInputs.length - 1) mInputs[idx + 1].focus();
+      else document.getElementById('mSaveBtn').click();
+    });
+  });
   const cadence=document.getElementById('measureCadence');
   if(cadence){
     const mm = measureMap();
@@ -190,12 +201,20 @@ function renderLogsDate(){
 }
 // The weigh-in card answers its own question: where this week sits against last week, with the
 // last month drawn under it, so logging a weight doesn't need a second trip to Trends.
-function renderWeighIn(){
-  const s = LedgerCore.weighInSummary(weightSeries(), VIEW_DATE), el = document.getElementById('wRead');
-  const btn = document.getElementById('wSaveBtn');
-  document.getElementById('wIn').placeholder = s && s.last ? s.last.kg : '';
-  btn.textContent = s && s.today ? 'Update weight' : 'Log weight';
+function syncWeighBtnLabel(s){
+  const btn = document.getElementById('wSaveBtn'), inp = document.getElementById('wIn');
+  if (!btn || !inp) return;
+  const hasTyped = inp.value.trim() !== '';
+  if (s && s.today) btn.textContent = 'Update weight';
+  else if (!hasTyped && s && s.last && s.last.kg > 0) btn.textContent = `Log ${s.last.kg} kg (same)`;
+  else btn.textContent = 'Log weight';
   btn.classList.toggle('ghost', !!(s && s.today));
+}
+let _lastWeighSummary = null;
+function renderWeighIn(){
+  const s = _lastWeighSummary = LedgerCore.weighInSummary(weightSeries(), VIEW_DATE), el = document.getElementById('wRead');
+  document.getElementById('wIn').placeholder = s && s.last ? s.last.kg : '';
+  syncWeighBtnLabel(s);
   if (!s){ el.innerHTML = '<div class="empty">Your trend starts with the first weigh-in.</div>'; return; }
   const lines = [];
   if (s.change != null) lines.push(`<b>${s.avg.toFixed(1)} kg</b> average this week, ${Math.abs(s.change) < 0.05 ? 'level with last week'
@@ -221,6 +240,7 @@ function stepWeight(d){
 }
 document.getElementById('wMinus').onclick = ()=> stepWeight(-0.1);
 document.getElementById('wPlus').onclick = ()=> stepWeight(0.1);
+document.getElementById('wIn').addEventListener('input', ()=> syncWeighBtnLabel(_lastWeighSummary));
 function renderLogsTab(){
   renderLogsDate();
   const wIn = document.getElementById('wIn');
@@ -230,6 +250,17 @@ function renderLogsTab(){
   }
   renderWeighIn();
   renderSupps();          // the daily dose strip, moved here from Plan
+  // Auto-open the Supplements disclosure whenever doses are still due today.
+  const suppEl = document.getElementById('suppToday');
+  const suppDet = suppEl && suppEl.closest('details.panel');
+  if (suppDet && typeof supps === 'function'){
+    const hasDue = supps().some(s=>{
+      const cells = LedgerCore.supplementWindow(s, suppTakenMap(s.id), VIEW_DATE, 14);
+      const cell = cells[cells.length - 1];
+      return cell && cell.due && !cell.taken;
+    });
+    if (hasDue) suppDet.open = true;
+  }
   renderMeasureForm();
   renderBodyFat();
   renderMeasureLog();

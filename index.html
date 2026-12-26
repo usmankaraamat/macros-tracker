@@ -64,6 +64,10 @@
   <span class="grow">Editing <b id="pastBannerDate"></b> — not today.</span>
   <button type="button" class="ghost sm" id="backToTodayBtn">Back to today</button>
 </div>
+<div class="notice warn" id="openDayBanner" hidden>
+  <span class="grow" id="openDayBannerText"></span>
+  <button type="button" class="ghost sm" id="closeDayBannerBtn">Close &amp; start today</button>
+</div>
 <div class="notice bad" id="aheadBanner" hidden>
   <span class="grow" id="aheadBannerText"></span>
   <button type="button" class="ghost sm" id="fixDatesBannerBtn">Fix dates</button>
@@ -339,6 +343,8 @@
       <span id="briefText" class="grow"></span>
       <button type="button" class="icon-btn" id="briefClose" aria-label="Dismiss"><span data-ui-icon="close"></span></button>
     </div>
+    <div class="read-item checkin-item" id="suppQuickRow" hidden></div>
+    <div class="read-item checkin-item" id="weighQuickRow" hidden></div>
   </section>
 
   <!-- THE CORRIDOR. One arc: 0 kcal at the left, the scale maximum at the right, the
@@ -396,6 +402,13 @@
       <span class="tactical">Every previously logged meal stays searchable without internet.</span>
     </div>
     <div class="chips" id="tplChips" hidden></div>
+    <div id="freqWrap" hidden>
+      <div class="freq-head">
+        <span class="label">Common items</span>
+        <span class="freq-hint">Tap to weigh · + logs last</span>
+      </div>
+      <div class="chips" id="freqChips"></div>
+    </div>
 
     <!-- Manual USDA logging — revealed from the composer's ⌃ menu -->
     <div id="manualBlock" hidden style="margin-top:16px;border-top:1px solid var(--rule);padding-top:16px">
@@ -412,6 +425,7 @@
       <div class="row">
         <div>
           <label for="food">Food</label>
+          <input type="search" id="foodFilter" class="food-filter" placeholder="Filter saved foods…" autocomplete="off" aria-label="Filter saved foods">
           <select id="food"></select>
         </div>
         <div>
@@ -646,6 +660,16 @@
      and Catalogue are what you read afterwards. The tab state lives in lift.js and is not
      touched by a re-render, so logging a set never moves you to another view. -->
 <div id="tabLift" class="tabview" role="tabpanel" aria-labelledby="tabbtn-lift" hidden>
+  <!-- Rest timer: sits outside the sub-tabs so checking History mid-rest keeps it visible. -->
+  <div id="restTimer" class="rest-timer" hidden aria-live="polite">
+    <div class="rest-timer-bar"><span id="restTimerFill"></span></div>
+    <div class="rest-timer-row">
+      <span class="rest-timer-label" id="restTimerLabel">Rest</span>
+      <span class="rest-timer-time" id="restTimerTime">1:30</span>
+      <button type="button" class="rest-timer-skip" id="restTimerPlus">+30s</button>
+      <button type="button" class="rest-timer-skip" id="restTimerSkip">Skip</button>
+    </div>
+  </div>
   <div class="lift-tabs" role="tablist" aria-label="Lift views">
     <button type="button" role="tab" id="liftTabLog" data-lifttab="log" aria-selected="true" aria-controls="liftViewLog">Log today</button>
     <button type="button" role="tab" id="liftTabHistory" data-lifttab="history" aria-selected="false" aria-controls="liftViewHistory" tabindex="-1">History</button>
@@ -671,16 +695,6 @@
       <div class="omni-actions">
         <button type="button" id="liftBtn" class="omni-primary">Log sets</button>
         <button type="button" class="omni-chip" id="liftAiBtn" hidden title="Have the AI read a line the parser could not">Ask AI</button>
-      </div>
-      <!-- Rest timer: starts on every logged set, counts down 90s, and never gates
-           logging — the next set just restarts it. -->
-      <div id="restTimer" class="rest-timer" hidden aria-live="polite">
-        <div class="rest-timer-bar"><span id="restTimerFill"></span></div>
-        <div class="rest-timer-row">
-          <span class="rest-timer-label" id="restTimerLabel">Rest</span>
-          <span class="rest-timer-time" id="restTimerTime">1:30</span>
-          <button type="button" class="rest-timer-skip" id="restTimerSkip">Skip</button>
-        </div>
       </div>
       <div class="tactical" id="liftStatus" hidden></div>
       <!-- Live "last time" reference for the exercise being typed, so a top set can be
@@ -879,8 +893,6 @@
     <span id="photoName" class="grow"></span>
     <button type="button" class="icon-btn" id="photoClear" aria-label="Remove photo"><span data-ui-icon="close"></span></button>
   </div>
-  <!-- Past meals, one tap from the weigh sheet: ordered by the time of day, narrowed by typing. -->
-  <div class="suggest" id="suggestRow" role="group" aria-label="Meals you have logged before" hidden></div>
   <div class="composer-bar">
     <label for="nlInput" class="sr-only">Describe a meal</label>
     <textarea id="nlInput" rows="1" placeholder="Describe a meal…"></textarea>

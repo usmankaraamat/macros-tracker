@@ -97,6 +97,9 @@ let GOAL_TARGET_DATE = '';
 // The meal engineer's three preferred foods. Each record carries its nutrient base
 // so a USDA food remains available after a reload and while offline.
 let TERN_DEFAULTS = [];
+// Pin toggles (synced inside ledger_targets so every device shows the same layout).
+// Default `calories` to true so the compact 1-line summary (no arc dial) is the default everywhere.
+let PINS = { header:false, calories:true };
 const ACTIVITY_MULT = {sedentary:1.2, light:1.375, moderate:1.55, active:1.725, athlete:1.9};
 let INFLATE = 1 + PROTOCOL.penK/100, DEDUCT = 1 - PROTOCOL.penP/100;  // unweighed adjustments
 
@@ -129,6 +132,19 @@ function loadTargets(){
                         // rather than silently shipping the feature disabled.
                         autoLift: tn.autoLift !== false }; }
             PLANNER_SETTINGS = (t.planner && typeof t.planner === 'object') ? t.planner : null;
+            if (t.pins && typeof t.pins === 'object'){
+              PINS = { header: !!t.pins.header, calories: t.pins.calories !== false };
+            } else {
+              // Upgrading from v130 where pins were device-local only: keep calories pinned by
+              // default (v130 auto-wrote 'false' on first load) and migrate header pin as-is.
+              let h = false;
+              try { h = localStorage.getItem('eatify.pin.header') === 'true'; } catch(e){}
+              PINS = { header: h, calories: true };
+            }
+    } else {
+      let h = false;
+      try { h = localStorage.getItem('eatify.pin.header') === 'true'; } catch(e){}
+      PINS = { header: h, calories: true };
     }
     const pn = JSON.parse(localStorage.getItem('ledger_pen')||'null');
     // pn.oilK / pn.oilF may still be present from before the oil tax was dropped; ignored.
@@ -136,7 +152,7 @@ function loadTargets(){
   } catch(e){}
 }
 function saveTargets(){
-  try { localStorage.setItem('ledger_targets', JSON.stringify({floor:FLOOR_M,ceil:CEIL_M,pCfg:P_CFG,cCap:C_CAP,fCap:F_CAP,maint:MAINT,profile:PROFILE,trendStart:TREND_START,goalTargets:GOAL_TARGETS,goalTargetDate:GOAL_TARGET_DATE,goal:GOAL,mealPlan:MEAL_PLAN,train:TRAIN,planner:PLANNER_SETTINGS,ternDefaults:TERN_DEFAULTS})); } catch(e){}
+  try { localStorage.setItem('ledger_targets', JSON.stringify({floor:FLOOR_M,ceil:CEIL_M,pCfg:P_CFG,cCap:C_CAP,fCap:F_CAP,maint:MAINT,profile:PROFILE,trendStart:TREND_START,goalTargets:GOAL_TARGETS,goalTargetDate:GOAL_TARGET_DATE,goal:GOAL,mealPlan:MEAL_PLAN,train:TRAIN,planner:PLANNER_SETTINGS,ternDefaults:TERN_DEFAULTS,pins:PINS})); } catch(e){}
   stampTargets(); scheduleSync();              // a genuine local edit — wins LWW until someone edits later
 }
 function savePens(){
@@ -238,6 +254,7 @@ function checkStorage(){ _storageWarn = LedgerCore.storageLevel(storageUsed()).w
 function save(){
   ledger = ensureLedgerDay(ledger, VIEW_DATE);
   storeRecord('ledger_'+VIEW_DATE, ledger);
+  if (typeof _rememberedMap !== 'undefined') _rememberedMap = null;
   stampSyncMeta(VIEW_DATE); scheduleSync();    // mark this day edited now; sync (if configured) follows
   if (typeof noteProductUse === 'function') noteProductUse();
   if (typeof offerEatifyInstall === 'function') offerEatifyInstall();
@@ -351,6 +368,19 @@ function updateDayLabel(){
     ab.hidden = !ahead;
     const at = document.getElementById('aheadBannerText');
     if (at && ahead) at.textContent = `Active day (${prettyDate(ACTIVE_DATE)}) is ahead of today (${prettyDate(wall)}).`;
+  }
+
+  const ob = document.getElementById('openDayBanner');
+  if (ob){
+    const showOpen = openEarly && chk.allowed;
+    ob.hidden = !showOpen;
+    if (showOpen){
+      const nextLabel = chk.nextDate === wall ? 'Today' : prettyDate(chk.nextDate);
+      document.getElementById('openDayBannerText').innerHTML =
+        `<b>${escapeHtml(prettyDate(ACTIVE_DATE))}</b> is still open — close it when you're ready to start ${escapeHtml(nextLabel)}.`;
+      const obBtn = document.getElementById('closeDayBannerBtn');
+      if (obBtn) obBtn.textContent = `Close & start ${nextLabel}`;
+    }
   }
 
   // Only the live day can be closed, and never past today's wall-clock date.

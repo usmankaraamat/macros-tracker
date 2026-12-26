@@ -344,10 +344,11 @@ function renderLedgerTable(){
     }).join('');
   };
 
-  body.innerHTML = meals.map(m=>{
+  body.innerHTML = meals.map((m, mi)=>{
     const open = _keepOpenId != null && m.idx.some(i => ledger[i]._id === _keepOpenId);
     const tags = (m.usual ? '<span class="tag mine">your usual</span>' : '')
                + (m.estimate ? '<span class="tag">estimate</span>' : '');
+    const againLabel = VIEW_DATE === ACTIVE_DATE ? 'Log again' : 'Copy to today';
     return `<details class="meal"${open ? ' open' : ''}>
       <summary>
         <span class="meal-t">${m.time ? escapeHtml(m.time) : '–'}</span>
@@ -355,7 +356,7 @@ function renderLedgerTable(){
         <span class="meal-k">${Math.round(m.kcal)}<small>${Math.round(m.p)} g P</small></span>
       </summary>
       <div class="meal-parts">${partsHtml(m)}
-        <div class="meal-total"><span>Meal total</span><span>P ${m.p.toFixed(0)} · C ${m.c.toFixed(0)} · F ${m.f.toFixed(0)} g</span></div>
+        <div class="meal-total"><span>Meal total · P ${m.p.toFixed(0)} · C ${m.c.toFixed(0)} · F ${m.f.toFixed(0)} g</span><button type="button" class="sm ghost meal-again-btn" data-mealagain="${mi}">${againLabel}</button></div>
       </div>
     </details>`;
   }).join('');
@@ -373,6 +374,16 @@ function renderLedgerTable(){
 
   body.querySelectorAll('[data-del]').forEach(b => { b.onclick = ()=> removeEntry(+b.dataset.del); });
   body.querySelectorAll('[data-edit]').forEach(b => { b.onclick = ()=> editEntryGrams(+b.dataset.edit); });
+  body.querySelectorAll('[data-mealagain]').forEach(b => {
+    b.onclick = ()=>{
+      const m = meals[+b.dataset.mealagain];
+      if (!m) return;
+      const items = m.idx.map(idx => ledger[idx]).filter(Boolean);
+      if (!items.length) return;
+      const u = { name: m.name, kind: items.length > 1 ? 'dish' : 'food', items };
+      logRepeat(u, { targetDate: VIEW_DATE === ACTIVE_DATE ? VIEW_DATE : ACTIVE_DATE });
+    };
+  });
 }
 
 function escapeAttr(s){ return escapeHtml(String(s == null ? '' : s)).replace(/"/g, '&quot;'); }
@@ -410,20 +421,43 @@ function removeEntry(i){
 async function editEntryGrams(i){
   const e = ledger[i];
   if (!e) return;
-  const v = await promptSheet({
-    title: 'Edit grams',
-    body: e.name,
-    label: 'Grams',
-    type: 'number',
-    value: e.grams,
-    confirmLabel: 'Update'
+  const res = await openSheet((sheet, close)=>{
+    sheetHead(sheet, 'Edit entry', e.name);
+    const field = document.createElement('div');
+    field.className = 'sheet-field';
+    const id = 'editGramsField' + Date.now();
+    const lab = document.createElement('label');
+    lab.setAttribute('for', id);
+    lab.textContent = 'Grams';
+    const input = document.createElement('input');
+    input.id = id; input.type = 'number'; input.inputMode = 'decimal'; input.step = 'any'; input.min = '0';
+    input.value = String(Math.round(e.grams * 10) / 10);
+    field.appendChild(lab); field.appendChild(input);
+    sheet.appendChild(field);
+
+    const wLab = document.createElement('label');
+    wLab.className = 'chk weigh-chk';
+    const wCb = document.createElement('input');
+    wCb.type = 'checkbox';
+    wCb.checked = !!e.weighed;
+    wLab.appendChild(wCb);
+    wLab.appendChild(document.createTextNode(' Weighed & exact'));
+    sheet.appendChild(wLab);
+
+    let toggled = false;
+    wCb.onchange = ()=>{ toggled = true; };
+    input.addEventListener('input', ()=>{ if (!toggled) wCb.checked = true; });
+    const submit = ()=>{
+      const g = parseFloat(input.value);
+      if (!(g > 0)){ toast('Grams must be a number above zero.', { tone: 'warn' }); input.focus(); return; }
+      close({ grams: g, weighed: wCb.checked });
+    };
+    input.addEventListener('keydown', ev=>{ if (ev.key === 'Enter'){ ev.preventDefault(); submit(); } });
+    sheetActions(sheet, 'Update', 'Cancel', null, submit, ()=> close(null));
+    return input;
   });
-  if (v == null || v === '') return;
-  const g = parseFloat(v);
-  if (!(g > 0)){
-    toast('Grams must be a number above zero.', { tone: 'warn' });
-    return;
-  }
+  if (!res) return;
+  const g = res.grams, weighed = res.weighed;
   const base = e.base || getBase(e.name);
   if (!base){
     toast(`No nutrition data stored for ${e.name}.`, { tone: 'warn' });
@@ -431,7 +465,7 @@ async function editEntryGrams(i){
   }
   const targetDate = VIEW_DATE;
   const prev = ledger[i];
-  const next = computeEntry(e.name, g, e.weighed, base, e.source, e.partOf);
+  const next = computeEntry(e.name, g, weighed, base, e.source, e.partOf);
   next._id=e._id; next.at=e.at; next.eatenAt=e.eatenAt; next.loggedAt=e.loggedAt;
   if (e.dishId) next.dishId=e.dishId;
   if (e.match) next.match=e.match;
@@ -439,7 +473,7 @@ async function editEntryGrams(i){
   ledger[i] = next;
   _keepOpenId = e._id;
   save(); render();
-  toast(`${e.name} set to ${g}g`, { undo: ()=>{
+  toast(`${e.name} set to ${g}g${weighed ? '' : ' (est)'}`, { undo: ()=>{
     const restored = Object.assign({}, prev, { updatedAt: new Date().toISOString() });
     if (VIEW_DATE === targetDate){ ledger[i] = restored; _keepOpenId = e._id; save(); render(); }
     else {
@@ -456,7 +490,7 @@ async function editEntryGrams(i){
 // Typed-but-unsaved text in the Logs forms and the set editor. A re-render rebuilds those fields
 // from storage, and a background sync re-renders by itself, so tape readings vanished half-way
 // through a set. Anything typed is marked, carried across a render of the same day, then restored.
-const DRAFT_FIELDS = '#wIn, #measureForm input, #liftSession .lift-edit-in, #qsKg, #qsReps';
+const DRAFT_FIELDS = '#wIn, #wqIn, #measureForm input, #liftSession .lift-edit-in, #qsKg, #qsReps';
 let _draftDay = null;
 document.addEventListener('input', ev=>{
   if (ev.target.matches && ev.target.matches(DRAFT_FIELDS)) ev.target.dataset.draft = '1';
@@ -525,11 +559,113 @@ function renderToday(){
   renderMacros(t);
   renderMicros(t);
   renderSuppToday();
+  renderDailyCheckin();
   renderMoreHint();
   _mealUnits = null;         // the ledger may have changed; rebuilt when next needed
+  _freqFoods = null;
   renderLedgerTable();
-  renderSuggestions();
   renderTemplates();
+  renderFrequents();
+}
+
+// Self-dismissing daily check-in items inside Today's read:
+// - due untaken supplements (with Take all when >= 2)
+// - morning weigh-in when today has none yet (dismissible for this session)
+let _weighCheckinDismissedDate = '';
+function renderDailyCheckin(){
+  const suppRow = document.getElementById('suppQuickRow');
+  const weighRow = document.getElementById('weighQuickRow');
+  if (!suppRow || !weighRow) return;
+  const live = VIEW_DATE === ACTIVE_DATE;
+  if (!live){
+    suppRow.hidden = true; suppRow.innerHTML = '';
+    weighRow.hidden = true; weighRow.innerHTML = '';
+    return;
+  }
+
+  // Due untaken supplements
+  const dueTodo = [];
+  if (typeof supps === 'function' && typeof suppTakenMap === 'function'){
+    supps().forEach(s=>{
+      const cells = LedgerCore.supplementWindow(s, suppTakenMap(s.id), VIEW_DATE, 14);
+      const cell = cells[cells.length - 1];
+      if (cell && cell.due && !cell.taken) dueTodo.push(s);
+    });
+  }
+  if (!dueTodo.length){
+    suppRow.hidden = true; suppRow.innerHTML = '';
+  } else {
+    suppRow.hidden = false;
+    suppRow.innerHTML = `<span class="checkin-label">Supps</span>`
+      + `<div class="checkin-supps">${dueTodo.map((s, i)=>
+          `<button type="button" class="chip" data-cisupp="${i}">${escapeHtml(s.name)}</button>`).join('')}`
+      + (dueTodo.length >= 2 ? `<button type="button" class="sm" id="ciSuppAll">Take all</button>` : '')
+      + `</div>`;
+    suppRow.querySelectorAll('[data-cisupp]').forEach(b=>{
+      b.onclick = ()=>{
+        const s = dueTodo[+b.dataset.cisupp];
+        if (!s) return;
+        toggleSupp(s.id, VIEW_DATE);
+        haptic();
+        toast(`${s.name} logged`);
+      };
+    });
+    const allBtn = document.getElementById('ciSuppAll');
+    if (allBtn) allBtn.onclick = ()=>{
+      const targetDate = VIEW_DATE;
+      const log = suppLog(), meta = suppLogMeta();
+      const prev = (log[targetDate] || []).slice();
+      const cur = prev.slice();
+      dueTodo.forEach(s=>{ if (cur.indexOf(s.id) < 0) cur.push(s.id); });
+      log[targetDate] = cur; meta[targetDate] = new Date().toISOString();
+      saveSuppLog(log, meta); scheduleSync(); haptic(); render();
+      toast(`Logged ${dueTodo.length} supplements`, { undo: ()=>{
+        const l = suppLog(), m = suppLogMeta();
+        l[targetDate] = prev; m[targetDate] = new Date().toISOString();
+        saveSuppLog(l, m); scheduleSync(); render();
+      } });
+    };
+  }
+
+  // Morning weigh-in check-in
+  const wMap = typeof weightsMap === 'function' ? weightsMap() : {};
+  const hasTodayW = (+wMap[VIEW_DATE] > 0);
+  if (hasTodayW || _weighCheckinDismissedDate === VIEW_DATE){
+    weighRow.hidden = true; weighRow.innerHTML = '';
+  } else {
+    const lastW = typeof latestWeight === 'function' ? latestWeight() : 0;
+    const pre = lastW > 0 ? String(lastW) : '';
+    weighRow.hidden = false;
+    weighRow.innerHTML = `<span class="checkin-label">Weigh in</span>`
+      + `<div class="checkin-weigh">`
+      + `<button type="button" class="ghost sm wq-step" id="wqMinus" aria-label="0.1 kg less">−</button>`
+      + `<input type="number" id="wqIn" min="0" step="0.1" inputmode="decimal" placeholder="kg" value="${escapeAttr(pre)}" aria-label="Morning weight in kg">`
+      + `<button type="button" class="ghost sm wq-step" id="wqPlus" aria-label="0.1 kg more">+</button>`
+      + `<button type="button" class="sm" id="wqLog">Log</button>`
+      + `</div>`
+      + `<button type="button" class="icon-btn" id="wqDismiss" aria-label="Dismiss weigh-in prompt" title="Not today">${uiIcon('close', 16)}</button>`;
+    const inp = document.getElementById('wqIn');
+    const step = d => {
+      const base = parseFloat(inp.value) || lastW || 0;
+      if (!(base > 0)){ inp.focus(); return; }
+      inp.value = (Math.round((base + d) * 10) / 10).toFixed(1);
+      inp.dataset.draft = '1';
+      haptic();
+    };
+    const commitW = ()=>{
+      const v = parseFloat(inp.value);
+      if (!(v > 0)){ inp.focus(); return; }
+      if (typeof saveWeighInValue === 'function') saveWeighInValue(v);
+    };
+    document.getElementById('wqMinus').onclick = ()=> step(-0.1);
+    document.getElementById('wqPlus').onclick = ()=> step(0.1);
+    document.getElementById('wqLog').onclick = commitW;
+    inp.addEventListener('keydown', ev=>{ if (ev.key === 'Enter'){ ev.preventDefault(); commitW(); } });
+    document.getElementById('wqDismiss').onclick = ()=>{
+      _weighCheckinDismissedDate = VIEW_DATE;
+      weighRow.hidden = true; weighRow.innerHTML = '';
+    };
+  }
 }
 
 
@@ -604,30 +740,65 @@ function repeatChipHTML(u, attr, i){
 // Tapping a repeat re-weighs it rather than re-logging the old amount. A saved food is an
 // INGREDIENT, not a portion — the same roti is 120 g one day and 150 g the next — so the tap
 // opens a weigh sheet with each ingredient's last amount prefilled and selected: accept it with
-// Enter, or type the new weight. A dish asks for every ingredient, so a multi-item meal stays
-// accurate. Set an ingredient to 0 to drop it from this log.
-function weighSheet(u){
+// Enter, or type the new weight. For single-item foods, top-3 recent gram pills log in one tap.
+// A dish asks for every ingredient, so a multi-item meal stays accurate. Set an ingredient to 0
+// to drop it from this log.
+function weighSheet(u, opts){
+  const o = opts || {};
   return openSheet((sheet, close)=>{
     const many = u.items.length > 1;
-    sheetHead(sheet, u.name, many ? 'Enter the weight of each ingredient — 0 to skip one.' : 'Enter the weight you ate.');
+    sheetHead(sheet, u.name, many ? 'Enter the weight of each ingredient — 0 to skip one.' : 'Enter the weight you ate, or tap a recent portion.');
     const inputs = [];
-    u.items.forEach(e=>{
+    const defaultWeighed = o.defaultWeighed != null ? !!o.defaultWeighed : u.items.every(e => e.weighed !== false);
+    const wLab = document.createElement('label');
+    wLab.className = 'chk weigh-chk';
+    const wCb = document.createElement('input');
+    wCb.type = 'checkbox';
+    wCb.checked = defaultWeighed;
+    wLab.appendChild(wCb);
+    wLab.appendChild(document.createTextNode(' Weighed & exact'));
+    let userToggledWeighed = false;
+    wCb.onchange = ()=>{ userToggledWeighed = true; };
+
+    if (!many){
+      const item = u.items[0];
+      const presets = (u.topGrams && u.topGrams.length ? u.topGrams : LedgerCore.topGramsFor(allDays(true), item.name, 4));
+      if (presets && presets.length){
+        const pWrap = document.createElement('div');
+        pWrap.className = 'weigh-presets';
+        const lastG = Math.round(item.grams);
+        presets.slice(0, 4).forEach(g=>{
+          const pb = document.createElement('button');
+          pb.type = 'button';
+          pb.className = 'chip' + (g === lastG ? ' on' : '');
+          pb.textContent = `${g}g`;
+          pb.onclick = ()=> close({ grams: [g], weighed: g === lastG ? wCb.checked : true });
+          pWrap.appendChild(pb);
+        });
+        sheet.appendChild(pWrap);
+      }
+    }
+
+    u.items.forEach((e, idx)=>{
       const row = document.createElement('label');
       row.className = 'weigh-row';
       const name = document.createElement('span');
       name.className = 'weigh-name'; name.textContent = e.name;         // textContent escapes the name
       const inp = document.createElement('input');
       inp.type = 'number'; inp.min = '0'; inp.step = '1'; inp.inputMode = 'decimal';
-      inp.value = Math.round(e.grams);
+      const startG = (o.overrideGrams && o.overrideGrams[idx] != null) ? o.overrideGrams[idx] : e.grams;
+      inp.value = Math.round(startG);
+      inp.addEventListener('input', ()=>{ if (!userToggledWeighed) wCb.checked = true; });
       const unit = document.createElement('span');
       unit.className = 'weigh-unit'; unit.textContent = 'g';
       row.appendChild(name); row.appendChild(inp); row.appendChild(unit);
       sheet.appendChild(row);
       inputs.push(inp);
     });
+    sheet.appendChild(wLab);
     const commit = ()=>{
       const grams = inputs.map(inp => Math.max(0, +inp.value || 0));
-      close(grams.some(g => g > 0) ? grams : null);
+      close(grams.some(g => g > 0) ? { grams, weighed: wCb.checked } : null);
     };
     // Enter advances to the next ingredient, and commits from the last.
     inputs.forEach((inp, idx)=> inp.addEventListener('keydown', ev=>{
@@ -635,89 +806,168 @@ function weighSheet(u){
       ev.preventDefault();
       if (idx < inputs.length - 1) inputs[idx + 1].focus(); else commit();
     }));
-    sheetActions(sheet, many ? `Log ${u.name}` : 'Log', 'Cancel', null, commit, ()=> close(null));
+    const btnLabel = o.targetDate && o.targetDate !== VIEW_DATE
+      ? `Copy to today`
+      : (many ? `Log ${u.name}` : 'Log');
+    sheetActions(sheet, btnLabel, 'Cancel', null, commit, ()=> close(null));
     return inputs[0];
   });
 }
-// Weigh-then-log a repeat or a usual. Shared by both so an identical-looking control means the
-// same thing everywhere. The toast carries the undo.
-async function logRepeat(u){
-  if (!u) return;
-  const grams = await weighSheet(u);
-  if (!grams) return;                                  // cancelled, or every ingredient zeroed
-  const targetDate = VIEW_DATE;
-  const before = ledger.slice();
+
+// Shared commit path for repeats, common-item quick-log (+), weighSheet presets,
+// composer inline-gram chips, and meal-card Log again / Copy to today.
+function commitRepeatItems(u, gramsArr, weighedOverride, opts){
+  if (!u || !gramsArr || !gramsArr.length) return false;
+  const o = opts || {};
+  const targetDate = o.targetDate || VIEW_DATE;
+  const sameDay = targetDate === VIEW_DATE;
+  const before = sameDay ? ledger.slice() : null;
+  let otherDayArr = null;
+  if (!sameDay){
+    try { otherDayArr = JSON.parse(localStorage.getItem('ledger_' + targetDate) || '[]'); } catch(e){ otherDayArr = []; }
+    if (!Array.isArray(otherDayArr)) otherDayArr = [];
+  }
   const addedIds = [];
   let added = 0;
+  const nowIso = new Date().toISOString();
   u.items.forEach((e, idx)=>{
-    const g = grams[idx];
-    if (!(g > 0)) return;                              // a zeroed ingredient is dropped from this log
+    const g = +gramsArr[idx] || 0;
+    if (!(g > 0)) return;
     const base = e.base || getBase(e.name);
     if (!base) return;
     if (!foodBase[e.name]) registerFood(e.name, base, e.source);
-    const ne = computeEntry(e.name, g, e.weighed, base, e.source, e.partOf);
-    pushEntry(ne);
+    const w = weighedOverride != null ? !!weighedOverride : !!e.weighed;
+    const ne = computeEntry(e.name, g, w, base, e.source, e.partOf);
+    if (e.match) ne.match = e.match;
+    if (sameDay){
+      pushEntry(ne);
+    } else {
+      ne.loggedAt = nowIso; ne.updatedAt = nowIso; ne.eatenAt = nowIso; ne.at = nowIso;
+      if (!ne._id) ne._id = newRecordId('food');
+      otherDayArr.push(ne);
+    }
     if (ne._id) addedIds.push(ne._id);
     added++;
   });
-  if (!added){ toast(`No nutrition data stored for ${u.name}.`, { tone:'warn' }); return; }
-  haptic(); save(); render();
-  toast(u.items.length > 1 ? `Logged ${u.name} · ${added} item${added===1?'':'s'}` : `Logged ${u.name}`,
-    { undo: ()=>{
-      const now = new Date().toISOString();
-      addedIds.forEach(id => tombstoneEntry(targetDate, id, now));
-      if (VIEW_DATE === targetDate){ ledger = before; save(); render(); }
-      else {
-        const drop = new Set(addedIds);
-        let arr = []; try { arr = JSON.parse(localStorage.getItem('ledger_' + targetDate) || '[]'); } catch(err){}
-        try { localStorage.setItem('ledger_' + targetDate, JSON.stringify(arr.filter(x => !x || !drop.has(x._id)))); } catch(err){}
-        stampSyncMeta(targetDate); scheduleSync();
-      }
-    } });
+  if (!added){ toast(`No nutrition data stored for ${u.name}.`, { tone:'warn' }); return false; }
+  if (sameDay){
+    haptic(); save(); render();
+  } else {
+    storeRecord('ledger_' + targetDate, ensureLedgerDay(otherDayArr, targetDate));
+    stampSyncMeta(targetDate); scheduleSync(); haptic();
+    if (typeof noteProductUse === 'function') noteProductUse();
+  }
+  const label = u.items.length > 1
+    ? `${sameDay ? 'Logged' : 'Copied to today:'} ${u.name} · ${added} item${added===1?'':'s'}`
+    : `${sameDay ? 'Logged' : 'Copied to today:'} ${u.name} · ${Math.round(gramsArr[0])}g`;
+  toast(label, { undo: ()=>{
+    const now = new Date().toISOString();
+    addedIds.forEach(id => tombstoneEntry(targetDate, id, now));
+    if (VIEW_DATE === targetDate){
+      if (sameDay && before){ ledger = before; save(); render(); }
+      else { load(); render(); }
+    } else {
+      const drop = new Set(addedIds);
+      let arr = []; try { arr = JSON.parse(localStorage.getItem('ledger_' + targetDate) || '[]'); } catch(err){}
+      try { localStorage.setItem('ledger_' + targetDate, JSON.stringify(arr.filter(x => !x || !drop.has(x._id)))); } catch(err){}
+      stampSyncMeta(targetDate); scheduleSync();
+    }
+  } });
   return true;
+}
+
+// Weigh-then-log a repeat or a usual. Shared by both so an identical-looking control means the
+// same thing everywhere. The toast carries the undo.
+async function logRepeat(u, opts){
+  if (!u) return false;
+  const res = await weighSheet(u, opts);
+  if (!res) return false;                              // cancelled, or every ingredient zeroed
+  return commitRepeatItems(u, res.grams, res.weighed, opts);
+}
+
+// ---- COMMON ITEMS (directly below saved meals) --------------------------------
+// Restores frequent single-ingredient staples (including chicken breast, milk,
+// vegetable oil, sugar, rice, bread) so they are always one tap away.
+let _freqFoods = null;
+function freqFoodsNow(){
+  return _freqFoods || (_freqFoods = LedgerCore.frequentFoods(allDays(true), { limit: 12, asOf: VIEW_DATE }));
+}
+function renderFrequents(){
+  const wrap = document.getElementById('freqWrap');
+  const box = document.getElementById('freqChips');
+  if (!wrap || !box) return;
+  const list = freqFoodsNow();
+  if (!list.length){ wrap.hidden = true; box.innerHTML = ''; syncAddPanel(); return; }
+  wrap.hidden = false;
+  box.innerHTML = list.map((u, i)=>{
+    const g = Math.round(u.items[0].grams);
+    return `<span class="chip">`
+      + `<button type="button" class="chip-main" data-fq="${i}">${escapeHtml(u.name)} <small>${g}g</small></button>`
+      + `<button type="button" class="icon-btn chip-plus" data-fq1="${i}" aria-label="Log ${g}g ${escapeAttr(u.name)} now" title="Log ${g}g now">+</button>`
+      + `</span>`;
+  }).join('');
+  box.querySelectorAll('[data-fq]').forEach(b=>{
+    b.onclick = ()=>{ const u = list[+b.dataset.fq]; if (u) logRepeat(u); };
+  });
+  box.querySelectorAll('[data-fq1]').forEach(b=>{
+    b.onclick = ev=>{
+      ev.stopPropagation();
+      const u = list[+b.dataset.fq1];
+      if (!u) return;
+      commitRepeatItems(u, [Math.round(u.items[0].grams)], u.items[0].weighed);
+    };
+  });
+  syncAddPanel();
 }
 
 // ---- PAST MEALS, above the composer -------------------------------------------
 // Most of what gets logged has been logged before, so the row above the text box offers it: by
 // time of day when the box is empty, by what is being typed otherwise ("ro" finds the roti). A
-// tap opens the weigh sheet with last time's amounts. No AI call, and it works offline.
-let _mealUnits = null, _suggested = [];
+// tap opens the weigh sheet with last time's amounts — or logs immediately when grams were typed.
+// No AI call, and it works offline.
+let _mealUnits = null;
 function mealUnitsNow(){
   return _mealUnits || (_mealUnits = LedgerCore.mealUnits(allDays(true), { tzOffsetMin: tzOffsetMin() }));
 }
 function suggestMeals(query, limit){
+  const seg = LedgerCore.parseQuickFoodSegment(query);
+  const q = seg.query;
   const now = new Date(Date.now() + tzOffsetMin()*60000);
-  return LedgerCore.rankMeals(mealUnitsNow(), { date: VIEW_DATE, query, limit,
-    minutes: VIEW_DATE === ACTIVE_DATE ? now.getUTCHours()*60 + now.getUTCMinutes() : null });
+  const minutes = VIEW_DATE === ACTIVE_DATE ? now.getUTCHours()*60 + now.getUTCMinutes() : null;
+  const norm = s => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const baseUnits = mealUnitsNow().slice();
+  const seen = new Set(baseUnits.map(u => norm(u.name)));
+  // Include saved usuals (pinned templates) so typing "cof" or "bre" surfaces them above the keyboard.
+  templates().forEach(t=>{
+    if (!t || !t.name || !Array.isArray(t.items) || !t.items.length) return;
+    const k = norm(t.name);
+    if (seen.has(k)) return;
+    seen.add(k);
+    baseUnits.push({
+      name: t.name, kind: t.items.length > 1 ? 'dish' : 'food', items: t.items, pinned: true,
+      words: {}, seen: [{ date: VIEW_DATE, min: minutes }]
+    });
+  });
+  // When actively typing, also include common single-ingredient staples (oil, sugar, milk, ghee).
+  if (q){
+    freqFoodsNow().forEach(f=>{
+      const k = norm(f.name);
+      if (seen.has(k)) return;
+      seen.add(k);
+      baseUnits.push({
+        name: f.name, kind: 'food', items: f.items, topGrams: f.topGrams,
+        words: (f.words || []).reduce((acc, w)=>{ acc[w] = 1; return acc; }, {}),
+        seen: [{ date: VIEW_DATE, min: minutes }]
+      });
+    });
+  }
+  const ranked = LedgerCore.rankMeals(baseUnits, { date: VIEW_DATE, query: q, limit: (limit || 8) + 4, minutes });
+  if (q){
+    // Lightly boost pinned usuals that match the query.
+    ranked.sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0));
+  }
+  return ranked.slice(0, limit || 8);
 }
-// Several foods can be typed in one go; the last one, after the comma or "and", is being typed now.
-const SEGMENT = /(?:[,;+&\n]|\band\b|\bwith\b)(?![\s\S]*(?:[,;+&\n]|\band\b|\bwith\b))/i;
-function typedSegment(){
-  const text = document.getElementById('nlInput').value, m = SEGMENT.exec(text);
-  const at = m ? m.index + m[0].length : 0;
-  return { head: m ? text.slice(0, m.index) : '', tail: text.slice(at).trim() };
-}
-function renderSuggestions(){
-  const row = document.getElementById('suggestRow');
-  const { tail } = typedSegment();
-  const typing = !!document.getElementById('nlInput').value.trim();
-  const busy = pending.length || mealPhotoB64 || !document.getElementById('parseStatus').hidden;
-  _suggested = busy || tail.length > 40 || (typing && !tail) ? [] : suggestMeals(tail, 8);
-  row.hidden = !_suggested.length;
-  row.innerHTML = _suggested.map((u,i)=>{
-    const kcal = Math.round(u.items.reduce((a,e)=> a + (+e.kcal || 0), 0));
-    return `<button type="button" class="chip" data-sg="${i}"><span>${escapeHtml(u.name)}</span>${kcal ? ` <small>${kcal}</small>` : ''}</button>`;
-  }).join('');
-  row.scrollLeft = 0;
-}
-document.getElementById('suggestRow').addEventListener('click', async ev=>{
-  const b = ev.target.closest('[data-sg]'); if (!b) return;
-  const inp = document.getElementById('nlInput'), { head } = typedSegment(), typed = inp.value;
-  if (!(await logRepeat(_suggested[+b.dataset.sg]))) return;
-  if (inp.value === typed && typed){ inp.value = head.trim(); autoGrow(); }   // only the part that was logged
-  renderSuggestions();
-});
-document.getElementById('nlInput').addEventListener('input', renderSuggestions);
 
 // ---- EMPTY-STATE ONE-TAP CHIPS: the fastest path to logging a repeat meal ----
 let _emptyTop = [];

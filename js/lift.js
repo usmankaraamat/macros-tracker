@@ -208,9 +208,30 @@ function restChime(){
     setTimeout(()=>{ try{ ctx.close(); }catch(e){} }, 900);
   }catch(e){}
 }
+function addRestSeconds(sec){
+  const addMs = (+sec || 30) * 1000;
+  const now = Date.now();
+  if (restEnd <= now || restDone){
+    restEnd = now + addMs;
+    restTotal = Math.max(30, +sec || 30);
+    restDone = false;
+    holdScreen(true);
+  } else {
+    restEnd += addMs;
+    restTotal += (+sec || 30);
+  }
+  try{ localStorage.setItem(REST_KEY, String(restEnd)); localStorage.setItem(REST_TOTAL_KEY, String(restTotal)); }catch(e){}
+  const el = document.getElementById('restTimer');
+  if (el){ el.hidden = false; el.className = 'rest-timer'; }
+  if (!restInt) restInt = setInterval(tickRestTimer, 200);
+  tickRestTimer();
+  haptic();
+}
 (function bindRestSkip(){
   const skip = document.getElementById('restTimerSkip');
   if (skip) skip.onclick = stopRestTimer;
+  const plus = document.getElementById('restTimerPlus');
+  if (plus) plus.onclick = ()=> addRestSeconds(30);
   resumeRestTimer();   // restore a rest that outlived a background eviction
 })();
 
@@ -294,6 +315,15 @@ document.getElementById('liftBtn').onclick = ()=>{
   const txt = document.getElementById('liftInput').value.trim();
   if (!txt){ liftStatus('Type your sets — one exercise per line, commas between sets.'); return; }
   liftPending = LedgerCore.parseWorkout(txt, exerciseCatalog());
+  const clean = liftPending.exercises.length > 0
+    && !liftPending.errors.length
+    && !(liftPending.partial || []).length
+    && !(liftPending.unresolved || []).length
+    && liftPending.exercises.every(x => !liftJumpNotice(x) && !liftSetCountNotice(x));
+  if (clean){
+    liftCommit(true);
+    return;
+  }
   // Start the rest the moment a set reads cleanly — this is when you've finished lifting,
   // even though the sets aren't committed until "Add to session". Commit restarts it, so
   // whichever button you press, the rest is running.
@@ -388,18 +418,38 @@ function renderLiftPending(){
       liftPending.exercises[+inp.dataset.pr].rir = v==='' ? null : Math.max(0, Math.min(10, +v||0));
     };
   });
-  document.getElementById('liftConfirm').onclick = liftCommit;
+  document.getElementById('liftConfirm').onclick = ()=> liftCommit(false);
   document.getElementById('liftCancel').onclick = ()=>{ liftPending=null; renderLiftPending(); };
 }
-function liftCommit(){
+function liftCommit(fromAuto){
   if (!liftPending || !liftPending.exercises.length) return;
   const done = liftPending.exercises, n = done.length;
+  const targetDate = VIEW_DATE;
+  const prevSnapshot = JSON.parse(JSON.stringify(workoutFor(targetDate)));
   const added = addToSession(done);
   liftPending = null;
   document.getElementById('liftInput').value = '';
   haptic(); startRestTimer(restSecondsFor(done)); render();
-  toast(`Logged ${n} ${n === 1 ? 'exercise' : 'exercises'}` +
-        (added ? ` · ${added} new in the catalogue` : ''));
+  const msg = `Logged ${n} ${n === 1 ? 'exercise' : 'exercises'}` +
+    (added ? ` · ${added} new in the catalogue` : '');
+  if (fromAuto){
+    toast(msg, { undo: ()=>{
+      if (VIEW_DATE !== targetDate) return;
+      const cur = workoutFor(targetDate), at = new Date().toISOString();
+      const prevSetIds = new Set();
+      (prevSnapshot.exercises || []).forEach(ex => (ex.sets || []).forEach(s => { if (s && s._id) prevSetIds.add(s._id); }));
+      const prevExIds = new Set((prevSnapshot.exercises || []).map(ex => ex && ex._id).filter(Boolean));
+      prevSnapshot._tombstones = Object.assign({}, cur._tombstones || {}, prevSnapshot._tombstones || {});
+      (cur.exercises || []).forEach(ex => {
+        if (ex && ex._id && !prevExIds.has(ex._id)) prevSnapshot._tombstones[ex._id] = at;
+        (ex && ex.sets || []).forEach(s => { if (s && s._id && !prevSetIds.has(s._id)) prevSnapshot._tombstones[s._id] = at; });
+      });
+      prevSnapshot.updatedAt = at;
+      saveWorkout(prevSnapshot); stopRestTimer(); render();
+    } });
+  } else {
+    toast(msg);
+  }
 }
 // Append sets to the day on screen. list = [{id, name, sets, rir}]; returns how many lifts were new.
 function addToSession(list){
@@ -415,7 +465,7 @@ function addToSession(list){
     if (!cat.some(c=>c.id===x.id)){ cat = cat.concat([{id:x.id, name:x.name, aliases:[]}]); added++; }
     const freshSets=x.sets.map(s=>Object.assign({},s,{_id:newRecordId('set'),loggedAt:now,updatedAt:now}));
     const cur = w.exercises.filter(e=>e.id===x.id)[0];
-    if (cur){ cur.sets = (cur.sets||[]).concat(freshSets); cur.updatedAt=now; if (x.rir!=null) cur.rir = x.rir; }
+    if (cur){ cur.sets = (cur.sets||[]).concat(freshSets); cur.updatedAt=now; if (x.rir !== undefined && x.rir !== null) cur.rir = x.rir; }
     else w.exercises.push({_id:`exercise_${hashId(`${VIEW_DATE}|${x.id}|${x.equipment||''}`)}`,id:x.id,name:x.name,sets:freshSets,
       rir:x.rir==null?null:x.rir,loggedAt:now,updatedAt:now});
   });
@@ -427,8 +477,8 @@ function addToSession(list){
 // ---- one set at a time, without typing ---------------------------------------
 // The card's own logger: the load and reps are already filled in (this lift's last set today,
 // else the plan, else last session), so a set is usually one tap. Logging keeps it open for the
-// next set and starts the rest. Only one card has it open.
-let liftQuick = null;                          // {id, name, kg, reps, bw, fail, step}
+// next set and starts the rest (skipped for warm-ups). Only one card has it open.
+let liftQuick = null;                          // {id, name, kg, reps, bw, rir, warmup, step}
 function liftSetsBefore(id){
   const all = allWorkouts();
   return Object.keys(all).filter(d => d < VIEW_DATE).sort().reverse()
@@ -446,16 +496,24 @@ function openLiftQuick(id, name, rx){
     || (rx && (rx.kg != null || rx.bw) ? { kg: rx.kg || 0, reps: rx.reps, bw: rx.bw } : null)
     || work(before[0] && before[0].sets)[0] || { kg: '', reps: 10 };
   liftQuick = { id, name, kg: seed.kg, reps: seed.reps || 10, bw: !!seed.bw,
-    fail: today && today.rir != null ? +today.rir === 0 : usuallyToFailure(),
+    rir: today && today.rir != null ? Math.min(3, Math.max(0, +today.rir)) : (usuallyToFailure() ? 0 : null),
+    warmup: false,
     step: LedgerCore.loadStep([].concat(...before.map(e => work(e.sets).map(s => s.kg)))) };
 }
 function liftQuickHTML(n){
   const q = liftQuick, step = (key, d, label) => `<button type="button" class="ghost" data-qstep="${key}:${d}" aria-label="${label}">${d < 0 ? '−' : '+'}</button>`;
+  const rirOpts = [[0,'0'],[1,'1'],[2,'2'],[3,'3+'],[null,'–']];
   return `<div class="qs">
     <div class="qs-field">${step('kg', -q.step, `${q.step} kg less`)}<label><input type="number" id="qsKg" inputmode="decimal" min="0" step="any" value="${q.kg}"><span>${q.bw ? 'kg added' : 'kg'}</span></label>${step('kg', q.step, `${q.step} kg more`)}</div>
     <div class="qs-field">${step('reps', -1, 'One rep less')}<label><input type="number" id="qsReps" inputmode="numeric" min="1" step="1" value="${q.reps}"><span>reps</span></label>${step('reps', 1, 'One rep more')}</div>
-    <label class="qs-fail"><input type="checkbox" id="qsFail"${q.fail ? ' checked' : ''}> Taken to failure</label>
-    <div class="qs-go"><button type="button" class="ghost" id="qsClose">Done</button><button type="button" id="qsLog">Log set ${n}</button></div>
+    <div class="qs-opts">
+      <div class="qs-rir" role="group" aria-label="Reps in reserve">
+        <span class="qs-rir-lbl">RIR</span>
+        ${rirOpts.map(([v, lbl]) => `<button type="button" class="chip${q.rir === v ? ' on' : ''}" data-qrir="${v === null ? '' : v}" aria-pressed="${q.rir === v}">${lbl}</button>`).join('')}
+      </div>
+      <label class="chk qs-wu"><input type="checkbox" id="qsWarmup"${q.warmup ? ' checked' : ''}> Warm-up</label>
+    </div>
+    <div class="qs-go"><button type="button" class="ghost" id="qsClose">Done</button><button type="button" id="qsLog">${q.warmup ? 'Log warm-up' : `Log set ${n}`}</button></div>
   </div>`;
 }
 function bindLiftQuick(el){
@@ -463,8 +521,24 @@ function bindLiftQuick(el){
   const kg = document.getElementById('qsKg'), reps = document.getElementById('qsReps');
   kg.oninput = ()=>{ liftQuick.kg = kg.value; };
   reps.oninput = ()=>{ liftQuick.reps = reps.value; };
-  [kg, reps].forEach(i => { i.onfocus = ()=> i.select(); });
-  document.getElementById('qsFail').onchange = ev => { liftQuick.fail = ev.target.checked; };
+  [kg, reps].forEach(i => {
+    i.onfocus = ()=> i.select();
+    i.addEventListener('keydown', ev => { if (ev.key === 'Enter'){ ev.preventDefault(); logQuickSet(); } });
+  });
+  const wu = document.getElementById('qsWarmup');
+  if (wu) wu.onchange = ()=>{ liftQuick.warmup = wu.checked; render(); };
+  el.querySelectorAll('[data-qrir]').forEach(b => {
+    b.onclick = ()=>{
+      const raw = b.dataset.qrir;
+      liftQuick.rir = raw === '' ? null : +raw;
+      el.querySelectorAll('[data-qrir]').forEach(x => {
+        const on = x === b;
+        x.classList.toggle('on', on);
+        x.setAttribute('aria-pressed', String(on));
+      });
+      haptic();
+    };
+  });
   document.getElementById('qsClose').onclick = ()=>{ liftQuick = null; render(); };
   document.getElementById('qsLog').onclick = logQuickSet;
   el.querySelectorAll('[data-qstep]').forEach(b => { b.onclick = ()=>{
@@ -477,19 +551,24 @@ function logQuickSet(){
   const q = liftQuick, kg = +q.kg || 0, reps = Math.round(+q.reps || 0);
   if (!(reps > 0)){ document.getElementById('qsReps').focus(); return; }
   if (!q.bw && !(kg > 0)){ document.getElementById('qsKg').focus(); toast('Add the weight first.', { tone:'warn' }); return; }
-  const date = VIEW_DATE, set = q.bw ? { kg, reps, bw: true } : { kg, reps };
+  const isWu = !!q.warmup;
+  const date = VIEW_DATE;
+  const set = Object.assign(q.bw ? { kg, reps, bw: true } : { kg, reps }, isWu ? { warmup: true } : {});
   const had = (workoutFor(date).exercises||[]).filter(e => e.id === q.id)[0], hadRir = had ? had.rir : null;
-  addToSession([{ id: q.id, name: q.name, sets: [set], rir: q.fail ? 0 : null }]);
-  ['qsKg','qsReps'].forEach(k => { delete document.getElementById(k).dataset.draft; });
-  haptic(); startRestTimer(restSecondsFor([{ id: q.id, name: q.name }])); render();
-  toast(`${q.name}: ${SET_TXT(set)}`, { undo: ()=>{
+  addToSession([{ id: q.id, name: q.name, sets: [set], rir: isWu ? undefined : q.rir }]);
+  if (isWu) liftQuick.warmup = false;
+  ['qsKg','qsReps'].forEach(k => { const el = document.getElementById(k); if (el) delete el.dataset.draft; });
+  haptic();
+  if (!isWu) startRestTimer(restSecondsFor([{ id: q.id, name: q.name }]));
+  render();
+  toast(`${q.name}: ${SET_TXT(set)}${isWu ? ' (warm-up)' : ''}`, { undo: ()=>{
     if (date !== VIEW_DATE) return;
     const w = workoutFor(date), at = new Date().toISOString(), i = (w.exercises||[]).findIndex(e => e.id === q.id);
     if (i < 0) return;
     const ex = w.exercises[i], gone = ex.sets.pop();
     w._tombstones = w._tombstones || {}; w._tombstones[gone._id] = at;
     if (!ex.sets.length){ w._tombstones[ex._id] = at; w.exercises.splice(i, 1); } else { ex.rir = hadRir; ex.updatedAt = at; }
-    saveWorkout(w); stopRestTimer(); render();
+    saveWorkout(w); if (!isWu) stopRestTimer(); render();
   } });
 }
 // Fallback only: hand the AI the lines the grammar rejected and nothing else. It returns
@@ -610,7 +689,7 @@ function renderLiftSession(all, W){
     const last = (p && p.x.kind === '--') ? '' : planLastTop(id);
     const todo = p ? Math.max(0, Math.min(12, (p.sets != null ? p.sets : planSetCount(p.x.target)) - working)) : 0;
     const chips = sets.map((s,si)=>
-      `<button type="button" class="set-chip done${s.warmup?' warm':''}" data-set="${i}.${si}" title="Tap to toggle warm-up">${SET_TXT(s)}${s.warmup?' <span class="wu">wu</span>':''}</button>`
+      `<button type="button" class="set-chip done${s.warmup?' warm':''}" data-set="${i}.${si}" title="Tap to edit, toggle warm-up, or delete">${SET_TXT(s)}${s.warmup?' <span class="wu">wu</span>':''}</button>`
     ).join('') + (quick || (p && p.x.kind === '--') ? '' : Array.from({length: Math.max(1, todo)}, (_, k)=>
       `<button type="button" class="set-chip plan" data-quick="${escapeAttr(id)}">${todo ? `set ${working + k + 1}` : '+ set'}</button>`).join(''));
     const head = `<div class="xc-h"><b class="xc-n">${escapeHtml(name)}${p ? kindTag(p) : ''}</b><i class="xc-t">${escapeHtml(right)}</i></div>`
@@ -692,15 +771,11 @@ function renderLiftSession(all, W){
       } });
     };
   });
-  // Tap a set to toggle it as a warm-up — excluded from volume, top set, e1RM and fatigue.
+  // Tap a set to edit weight/reps, toggle warm-up, or delete it.
   el.querySelectorAll('[data-set]').forEach(btn=>{
     btn.onclick = ()=>{
       const [i,si] = btn.dataset.set.split('.').map(Number);
-      const cur = workoutFor(VIEW_DATE), s = cur.exercises[i] && cur.exercises[i].sets[si];
-      if (!s) return;
-      if (s.warmup) delete s.warmup; else s.warmup = true;
-      s.updatedAt=new Date().toISOString();
-      saveWorkout(cur); render();
+      openSetActionSheet(i, si);
     };
   });
   el.querySelectorAll('input[data-lr]').forEach(inp=>{
@@ -895,8 +970,92 @@ function renderLiftPicker(all){
 // The weekly split is optional: with every day left on "Rest" the planner decides, and calling a
 // training day "Rest" would be wrong.
 function usesSplit(){ return TRAIN.split.some(s => LedgerCore.isTrainingSplit(s)); }
+function openSetActionSheet(exIdx, setIdx){
+  const targetDate = VIEW_DATE;
+  const cur = workoutFor(targetDate);
+  const ex = cur.exercises[exIdx];
+  const s = ex && ex.sets && ex.sets[setIdx];
+  if (!ex || !s) return;
+  openSheet((sheet, close)=>{
+    sheetHead(sheet, `${ex.name} · Set ${setIdx + 1}`);
+    const row = document.createElement('div');
+    row.className = 'targets-grid';
+    row.innerHTML = `<div><label for="saKg">${s.bw ? 'Added kg' : 'Weight (kg)'}</label><input type="number" id="saKg" min="0" step="any" inputmode="decimal" value="${s.kg}"></div>`
+      + `<div><label for="saReps">Reps</label><input type="number" id="saReps" min="1" step="1" inputmode="numeric" value="${s.reps}"></div>`;
+    sheet.appendChild(row);
+    const wuLab = document.createElement('label');
+    wuLab.className = 'chk weigh-chk';
+    const wuCb = document.createElement('input');
+    wuCb.type = 'checkbox';
+    wuCb.checked = !!s.warmup;
+    wuLab.appendChild(wuCb);
+    wuLab.appendChild(document.createTextNode(' Warm-up set'));
+    sheet.appendChild(wuLab);
+
+    const kgEl = row.querySelector('#saKg'), repsEl = row.querySelector('#saReps');
+    const saveSet = ()=>{
+      const kg = +kgEl.value || 0;
+      const reps = Math.round(+repsEl.value || 0);
+      if (!(reps > 0)){ repsEl.focus(); return; }
+      if (!s.bw && !(kg > 0)){ kgEl.focus(); toast('Weight must be above 0.', { tone:'warn' }); return; }
+      const w = workoutFor(targetDate);
+      const tEx = w.exercises[exIdx], tS = tEx && tEx.sets && tEx.sets[setIdx];
+      if (!tS){ close(null); return; }
+      tS.kg = kg; tS.reps = reps;
+      if (wuCb.checked) tS.warmup = true; else delete tS.warmup;
+      tS.updatedAt = new Date().toISOString();
+      tEx.updatedAt = tS.updatedAt;
+      saveWorkout(w); haptic(); close('saved'); render();
+      toast(`Updated set ${setIdx + 1}: ${SET_TXT(tS)}`);
+    };
+    [kgEl, repsEl].forEach(inp => inp.addEventListener('keydown', ev => { if (ev.key === 'Enter'){ ev.preventDefault(); saveSet(); } }));
+
+    const actions = document.createElement('div');
+    actions.className = 'footer-actions sa-actions';
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button'; delBtn.className = 'danger'; delBtn.textContent = 'Delete set';
+    delBtn.onclick = ()=>{
+      const w = workoutFor(targetDate);
+      const tEx = w.exercises[exIdx];
+      const gone = tEx && tEx.sets && tEx.sets[setIdx];
+      if (!gone){ close(null); return; }
+      const at = new Date().toISOString();
+      const exCopy = JSON.parse(JSON.stringify(tEx));
+      w._tombstones = w._tombstones || {};
+      w._tombstones[gone._id] = at;
+      tEx.sets.splice(setIdx, 1);
+      const removedEx = tEx.sets.length === 0;
+      if (removedEx){ w._tombstones[tEx._id] = at; w.exercises.splice(exIdx, 1); }
+      else { tEx.updatedAt = at; }
+      saveWorkout(w); close('deleted'); render();
+      toast(`Removed set ${setIdx + 1} from ${exCopy.name}`, { undo: ()=>{
+        if (VIEW_DATE !== targetDate) return;
+        const back = workoutFor(targetDate);
+        delete back._tombstones[gone._id];
+        if (removedEx){
+          delete back._tombstones[exCopy._id];
+          back.exercises.splice(Math.min(exIdx, back.exercises.length), 0, exCopy);
+        } else if (back.exercises[exIdx]){
+          back.exercises[exIdx].sets.splice(Math.min(setIdx, back.exercises[exIdx].sets.length), 0, gone);
+        }
+        saveWorkout(back); render();
+      } });
+    };
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button'; cancelBtn.className = 'ghost'; cancelBtn.textContent = 'Cancel';
+    cancelBtn.onclick = ()=> close(null);
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'button'; saveBtn.textContent = 'Save';
+    saveBtn.onclick = saveSet;
+    actions.append(delBtn, cancelBtn, saveBtn);
+    sheet.appendChild(actions);
+    return repsEl;
+  });
+}
+
 function renderLiftChips(all){
   const el = document.getElementById('liftChips'); if (!el) return;
+  if (!usesSplit()){ el.hidden = true; el.innerHTML = ''; return; }
   const sp = splitForDate(VIEW_DATE);
   const past = Object.keys(all).filter(x => x < VIEW_DATE && (all[x].exercises||[]).length).sort();
   // Only the last session of TODAY'S split — repeating a different split (offering "Repeat
